@@ -17,7 +17,7 @@ Target: a bare-metal Raspberry Pi Zero / Zero W (BCM2835) with a Pimoroni Pirate
 | `keyboard` | ✅ | Text to USB boot-keyboard reports, US layout (printable ASCII, tab, newline as Enter): press then all-keys-up per character; a text with any other character is refused before anything is typed; stopping lets go of a held key first. |
 | `log_buffer` | ✅ | Bounded log text that waits for a console; drops and counts what doesn't fit. |
 | `platform` | 🚧 | `Clock` and `Entropy`. Remaining work: a storage trait (likely `embedded-storage`'s `NorFlash`). |
-| `quick_menu` | 🚧 | Four-key menu on a 240×240 `embedded-graphics` target: home (logins or text items), a list of each (wraps around), a login with the password hidden until shown, a text item's lines with select asking to type it, any key stopping typing; long entries scroll a page at a time; each key's action in its corner. Remaining work: hide a shown password after a timeout; show typing progress and refusals on screen (only logged now). |
+| `quick_menu` | 🚧 | Four-key menu on a 240×240 `embedded-graphics` target: home (logins or text items), a list of each (wraps around), a login with the password hidden until shown, a text item's lines with select asking to type it, any key stopping typing, and a return to the list when typing ends; long entries scroll a page at a time; each key's action in its corner. Remaining work: hide a shown password after a timeout; show typing progress and refusals on screen (only logged now). |
 
 ## Pi Zero board (`boards/pi-zero/`)
 

@@ -209,10 +209,14 @@ impl QuickMenu {
     }
 
     /// Records what the board is doing, after [`Response::TypeText`] or [`Response::StopTyping`],
-    /// or when typing finishes on its own.
+    /// or when typing finishes on its own. When typing ends, finished or stopped, the menu returns
+    /// to the list with the typed item still selected.
     pub fn set_activity(&mut self, activity: Activity) -> Redraw {
         if self.activity == activity {
             return Redraw::NotNeeded;
+        }
+        if activity == Activity::Idle {
+            self.view = View::List;
         }
         self.activity = activity;
         Redraw::Needed
@@ -855,7 +859,20 @@ mod tests {
         assert_eq!(menu.press(Key::Back, &store), Response::StopTyping);
         assert_eq!(menu.set_activity(Activity::Idle), Redraw::Needed);
         assert_eq!(menu.set_activity(Activity::Idle), Redraw::NotNeeded);
-        assert_eq!(menu.press(Key::Back, &store), Response::Redraw);
+    }
+
+    #[test]
+    fn when_typing_ends_the_menu_returns_to_the_list_of_text_items() {
+        let store = examples();
+        let mut menu = QuickMenu::new();
+        let keys = [Key::Down, Key::Select, Key::Down, Key::Select, Key::Select];
+        assert_eq!(press_all(&mut menu, &store, &keys), Response::TypeText(1));
+        menu.set_activity(Activity::Typing);
+        assert_eq!(menu.set_activity(Activity::Idle), Redraw::Needed);
+        let screen = menu.screen(&store);
+        assert_eq!(screen.title, "Text items");
+        assert_eq!(screen.rows.get(1).unwrap().style, RowStyle::Selected);
+        assert_eq!(screen.hints, Hints::LIST);
     }
 
     #[test]
