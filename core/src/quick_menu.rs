@@ -64,14 +64,46 @@ pub enum Response {
     Unchanged,
     /// Call [`QuickMenu::draw`].
     Redraw,
-    /// Type out the text item at this index among the text items (see [`EntryStore::get`]), then
-    /// report it with [`QuickMenu::set_activity`].
-    TypeText(usize),
-    /// Stop the typing under way, then report it with [`QuickMenu::set_activity`].
+    /// Type this out, then call [`QuickMenu::typing_started`] (or nothing, if it can't be typed).
+    Type(TypeRequest),
+    /// Stop the typing under way; [`QuickMenu::typing_ended`] follows once it has stopped.
     StopTyping,
 }
 
-/// Whether a press changed what the screen should show.
+/// Something to type: part of one entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TypeRequest {
+    /// The entry's kind.
+    pub kind: Kind,
+    /// The entry's index among those of its kind (see [`EntryStore::get`]).
+    pub index: usize,
+    /// Which part of it.
+    pub part: Part,
+}
+
+/// A typeable part of an entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    /// A login's username.
+    Username,
+    /// A tab, to move from a username field to a password field.
+    Tab,
+    /// A login's password.
+    Password,
+    /// A text item's whole text.
+    Text,
+}
+
+/// How typing ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypingEnd {
+    /// Everything was typed.
+    Finished,
+    /// It was stopped, or there was no keyboard to type with.
+    Stopped,
+}
+
+/// Whether a change needs the screen drawn again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Redraw {
     /// Call [`QuickMenu::draw`].
@@ -82,10 +114,10 @@ pub enum Redraw {
 
 /// What the board is doing for the menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Activity {
+enum Activity {
     /// Nothing: keys work the menu.
     Idle,
-    /// Typing a text item: any key stops it.
+    /// Typing: any key stops it.
     Typing,
 }
 
@@ -115,12 +147,30 @@ struct EntryView {
     /// The first row on screen; may exceed the last useful one after the password is hidden, so
     /// every use goes through [`EntryView::first_row_within`].
     first_row: usize,
+    /// The highlighted part of a login; text items ignore it.
+    cursor: LoginItem,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Password {
     Hidden,
     Shown,
+}
+
+/// What the highlight can rest on in a login, top to bottom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoginItem {
+    Username,
+    Tab,
+    /// The row that shows or hides the password.
+    Reveal,
+    Password,
+}
+
+/// What select does in an entry.
+enum Selected {
+    View(EntryView),
+    Type(TypeRequest),
 }
 
 /// What one screen shows, before drawing.
@@ -135,6 +185,8 @@ struct Screen<'text> {
 struct Row<'text> {
     text: &'text str,
     style: RowStyle,
+    /// The login item this row shows, if any.
+    item: Option<LoginItem>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,11 +205,11 @@ struct Hints {
     back: &'static str,
 }
 
-/// Whether rows are hidden past one edge of the screen.
+/// Rows from `start` up to, not including, `end`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum More {
-    Yes,
-    No,
+struct Span {
+    start: usize,
+    end: usize,
 }
 
 /// Splits one line into rows of at most [`COLUMNS`] characters; an empty line is one empty row.
@@ -185,8 +237,10 @@ impl QuickMenu {
 
     /// Acts on `key`. On the home screen up and down choose logins or text items and select opens
     /// the list; in a list up and down move (wrapping around), select opens the entry and back
-    /// returns home; in an entry up and down scroll a page, select shows or hides a password or
-    /// asks to type a text item, and back returns to the list. While typing, any key asks to stop.
+    /// returns home. In a login up and down move the highlight between the username, a tab, the
+    /// show/hide row and the password (scrolling through a long one first), and select sends the
+    /// highlighted part or shows or hides the password; in a text item up and down scroll a page
+    /// and select sends the text; back returns to the list. While typing, any key asks to stop.
     pub fn press<const BYTES: usize>(&mut self, key: Key, entries: &EntryStore<BYTES>) -> Response {
         if self.activity == Activity::Typing {
             return Response::StopTyping;
@@ -196,8 +250,8 @@ impl QuickMenu {
             View::Home => self.press_home(key),
             View::List => self.press_list(key, entries.count_of(self.section)),
             View::Entry(view) => {
-                if let Some(response) = self.press_entry(key, view, entries) {
-                    return response;
+                if let Some(request) = self.press_entry(key, view, entries) {
+                    return Response::Type(request);
                 }
             }
         }
@@ -208,17 +262,32 @@ impl QuickMenu {
         }
     }
 
-    /// Records what the board is doing, after [`Response::TypeText`] or [`Response::StopTyping`],
-    /// or when typing finishes on its own. When typing ends, finished or stopped, the menu returns
-    /// to the list with the typed item still selected.
-    pub fn set_activity(&mut self, activity: Activity) -> Redraw {
-        if self.activity == activity {
-            return Redraw::NotNeeded;
-        }
-        if activity == Activity::Idle {
-            self.view = View::List;
-        }
-        self.activity = activity;
+    /// Records that the board started typing what [`Response::Type`] asked for.
+    pub fn typing_started(&mut self) -> Redraw {
+        self.activity = Activity::Typing;
+        Redraw::Needed
+    }
+
+    /// Records that typing ended. After a text item the menu returns to the list, the item still
+    /// selected. In a login it stays, and a finished part moves the highlight on (username to tab,
+    /// tab to password), so sending a whole login is select three times.
+    pub fn typing_ended<const BYTES: usize>(
+        &mut self,
+        end: TypingEnd,
+        entries: &EntryStore<BYTES>,
+    ) -> Redraw {
+        self.activity = Activity::Idle;
+        self.view = match (self.view, self.entry(entries), end) {
+            (View::Entry(view), Some(entry), TypingEnd::Finished)
+                if entry.kind() == Kind::Login =>
+            {
+                View::Entry(view.advanced(entry))
+            }
+            (View::Entry(view), Some(entry), TypingEnd::Stopped) if entry.kind() == Kind::Login => {
+                View::Entry(view)
+            }
+            (View::Home | View::List | View::Entry(_), _, _) => View::List,
+        };
         Redraw::Needed
     }
 
@@ -260,22 +329,25 @@ impl QuickMenu {
         }
     }
 
-    /// Changes the view, or returns the response that leaves it as it is.
+    /// Changes the view, or returns what select asks to type.
     fn press_entry<const BYTES: usize>(
         &mut self,
         key: Key,
         view: EntryView,
         entries: &EntryStore<BYTES>,
-    ) -> Option<Response> {
-        let row_count = self
-            .entry(entries)
-            .map_or(0, |entry| entry_rows(entry, view.password).count());
-        self.view = match (key, self.section) {
-            (Key::Select, Kind::Text) => return Some(Response::TypeText(self.selected)),
-            (Key::Select, Kind::Login) => View::Entry(view.toggled()),
-            (Key::Up, _) => View::Entry(view.scrolled_up(row_count)),
-            (Key::Down, _) => View::Entry(view.scrolled_down(row_count)),
-            (Key::Back, _) => View::List,
+    ) -> Option<TypeRequest> {
+        let Some(entry) = self.entry(entries) else {
+            self.view = View::List;
+            return None;
+        };
+        self.view = match key {
+            Key::Select => match view.select(entry, self.selected) {
+                Selected::View(view) => View::Entry(view),
+                Selected::Type(request) => return Some(request),
+            },
+            Key::Up => View::Entry(view.up(entry)),
+            Key::Down => View::Entry(view.down(entry)),
+            Key::Back => View::List,
         };
         None
     }
@@ -328,11 +400,36 @@ impl Default for QuickMenu {
     }
 }
 
+impl TypeRequest {
+    /// The text to type, borrowed from `entries`; `None` if the entry is gone or has no such part.
+    pub fn text<const BYTES: usize>(self, entries: &EntryStore<BYTES>) -> Option<&str> {
+        let entry = entries.get(self.kind, self.index)?;
+        match (self.part, entry.content) {
+            (Part::Tab, _) => Some("\t"),
+            (Part::Username, Content::Login { username, .. }) => Some(username),
+            (Part::Password, Content::Login { password, .. }) => Some(password),
+            (Part::Text, Content::Text(text)) => Some(text),
+            (Part::Username | Part::Password, Content::Text(_))
+            | (Part::Text, Content::Login { .. }) => None,
+        }
+    }
+}
+
 impl EntryView {
     const OPENED: Self = Self {
         password: Password::Hidden,
         first_row: 0,
+        cursor: LoginItem::Username,
     };
+
+    fn select(self, entry: Entry<'_>, index: usize) -> Selected {
+        let request = |kind, part| Selected::Type(TypeRequest { kind, index, part });
+        match (entry.content, self.cursor.part()) {
+            (Content::Text(_), _) => request(Kind::Text, Part::Text),
+            (Content::Login { .. }, Some(part)) => request(Kind::Login, part),
+            (Content::Login { .. }, None) => Selected::View(self.toggled()),
+        }
+    }
 
     const fn toggled(self) -> Self {
         let password = match self.password {
@@ -340,6 +437,20 @@ impl EntryView {
             Password::Shown => Password::Hidden,
         };
         Self { password, ..self }
+    }
+
+    fn up(self, entry: Entry<'_>) -> Self {
+        match entry.content {
+            Content::Text(_) => self.scrolled_up(row_count(entry, self.password)),
+            Content::Login { .. } => self.moved_up(entry),
+        }
+    }
+
+    fn down(self, entry: Entry<'_>) -> Self {
+        match entry.content {
+            Content::Text(_) => self.scrolled_down(row_count(entry, self.password)),
+            Content::Login { .. } => self.moved_down(entry),
+        }
     }
 
     fn scrolled_up(self, row_count: usize) -> Self {
@@ -355,9 +466,120 @@ impl EntryView {
         Self { first_row, ..self }
     }
 
+    /// Scrolls up through a highlighted item that starts above the screen, else highlights the
+    /// item before, showing its end.
+    fn moved_up(self, entry: Entry<'_>) -> Self {
+        let first = self.first_row_within(row_count(entry, self.password));
+        if self.span(entry, self.cursor).start < first {
+            return self.scrolled_up(row_count(entry, self.password));
+        }
+        let Some(cursor) = self.cursor.preceding() else {
+            return Self {
+                first_row: 0,
+                ..self
+            };
+        };
+        let span = self.span(entry, cursor);
+        let first_row = if span.start >= first {
+            first
+        } else {
+            span.end.saturating_sub(ROWS)
+        };
+        Self {
+            cursor,
+            first_row,
+            ..self
+        }
+    }
+
+    /// Scrolls down through a highlighted item that ends below the screen, else highlights the next
+    /// item, showing its start.
+    fn moved_down(self, entry: Entry<'_>) -> Self {
+        let row_count = row_count(entry, self.password);
+        let first = self.first_row_within(row_count);
+        if self.span(entry, self.cursor).end > first.saturating_add(ROWS) {
+            return self.scrolled_down(row_count);
+        }
+        match self.cursor.following() {
+            Some(cursor) => self.highlighting(cursor, entry),
+            None => self,
+        }
+    }
+
+    /// After typing a login part: highlights the part to send next.
+    fn advanced(self, entry: Entry<'_>) -> Self {
+        match self.cursor {
+            LoginItem::Username => self.highlighting(LoginItem::Tab, entry),
+            LoginItem::Tab => self.highlighting(LoginItem::Password, entry),
+            LoginItem::Reveal | LoginItem::Password => self,
+        }
+    }
+
+    /// Highlights `cursor`, scrolling only if its start is off screen.
+    fn highlighting(self, cursor: LoginItem, entry: Entry<'_>) -> Self {
+        let row_count = row_count(entry, self.password);
+        let first = self.first_row_within(row_count);
+        let span = self.span(entry, cursor);
+        let on_screen = (first..first.saturating_add(ROWS)).contains(&span.start);
+        let first_row = if on_screen {
+            first
+        } else {
+            span.start.min(last_first_row(row_count))
+        };
+        Self {
+            cursor,
+            first_row,
+            ..self
+        }
+    }
+
+    /// The rows showing `item` of the login `entry`.
+    fn span(self, entry: Entry<'_>, item: LoginItem) -> Span {
+        let mut rows = entry_rows(entry, self.password)
+            .enumerate()
+            .filter(|(_, row)| row.item == Some(item))
+            .map(|(index, _)| index);
+        let start = rows.next().unwrap_or(0);
+        let last = rows.last().unwrap_or(start);
+        Span {
+            start,
+            end: last.saturating_add(1),
+        }
+    }
+
     /// The first row to show of `row_count`, keeping the screen as full as possible.
     fn first_row_within(self, row_count: usize) -> usize {
         self.first_row.min(last_first_row(row_count))
+    }
+}
+
+impl LoginItem {
+    /// The part select types, or `None` for the show/hide row.
+    const fn part(self) -> Option<Part> {
+        match self {
+            Self::Username => Some(Part::Username),
+            Self::Tab => Some(Part::Tab),
+            Self::Password => Some(Part::Password),
+            Self::Reveal => None,
+        }
+    }
+
+    const fn following(self) -> Option<Self> {
+        match self {
+            Self::Username => Some(Self::Tab),
+            Self::Tab => Some(Self::Reveal),
+            Self::Reveal => Some(Self::Password),
+            Self::Password => None,
+        }
+    }
+
+    const fn preceding(self) -> Option<Self> {
+        match self {
+            Self::Username => None,
+            Self::Tab => Some(Self::Username),
+            Self::Reveal => Some(Self::Tab),
+            Self::Password => Some(Self::Reveal),
+        }
     }
 }
 
@@ -366,6 +588,7 @@ impl<'text> Row<'text> {
         Self {
             text,
             style: RowStyle::Label,
+            item: None,
         }
     }
 
@@ -373,6 +596,15 @@ impl<'text> Row<'text> {
         Self {
             text,
             style: RowStyle::Plain,
+            item: None,
+        }
+    }
+
+    /// A row showing `item` of a login.
+    const fn of_item(self, item: LoginItem) -> Self {
+        Self {
+            item: Some(item),
+            ..self
         }
     }
 
@@ -383,7 +615,23 @@ impl<'text> Row<'text> {
         } else {
             RowStyle::Plain
         };
-        Self { text, style }
+        Self {
+            text,
+            style,
+            item: None,
+        }
+    }
+
+    /// Highlighted if it shows the highlighted login item.
+    fn highlighted_at(self, cursor: LoginItem) -> Self {
+        if self.item == Some(cursor) {
+            Self {
+                style: RowStyle::Selected,
+                ..self
+            }
+        } else {
+            self
+        }
     }
 }
 
@@ -406,34 +654,6 @@ impl Hints {
         select: "stop",
         back: "",
     };
-
-    /// For an entry, given what select does and whether rows are hidden above and below.
-    const fn entry(select: &'static str, more_above: More, more_below: More) -> Self {
-        Self {
-            up: more_above.hint("up"),
-            down: more_below.hint("down"),
-            select,
-            back: "back",
-        }
-    }
-}
-
-impl More {
-    /// Whether there is anything past `first` when `shown` of `total` are on screen.
-    fn after(first: usize, shown: usize, total: usize) -> Self {
-        if first.saturating_add(shown) < total {
-            Self::Yes
-        } else {
-            Self::No
-        }
-    }
-
-    const fn hint(self, hint: &'static str) -> &'static str {
-        match self {
-            Self::Yes => hint,
-            Self::No => "",
-        }
-    }
 }
 
 impl<'text> Wrapped<'text> {
@@ -487,21 +707,16 @@ fn home_screen(section: Kind) -> Screen<'static> {
 
 /// One entry: its name as the title, then the screenful of rows `view` scrolled to.
 fn entry_screen(entry: Entry<'_>, view: EntryView, activity: Activity) -> Screen<'_> {
-    let row_count = entry_rows(entry, view.password).count();
-    let first_row = view.first_row_within(row_count);
+    let first_row = view.first_row_within(row_count(entry, view.password));
     let mut rows = FixedVec::new();
     for row in entry_rows(entry, view.password).skip(first_row).take(ROWS) {
-        let _ = rows.try_push(row);
+        let _ = rows.try_push(match entry.content {
+            Content::Login { .. } => row.highlighted_at(view.cursor),
+            Content::Text(_) => row,
+        });
     }
-    let more_above = if first_row > 0 { More::Yes } else { More::No };
-    let more_below = More::after(first_row, ROWS, row_count);
-    let select = match (entry.content, view.password) {
-        (Content::Login { .. }, Password::Hidden) => "show",
-        (Content::Login { .. }, Password::Shown) => "hide",
-        (Content::Text(_), _) => "type",
-    };
     let hints = match activity {
-        Activity::Idle => Hints::entry(select, more_above, more_below),
+        Activity::Idle => entry_hints(entry, view),
         Activity::Typing => Hints::TYPING,
     };
     Screen {
@@ -511,32 +726,68 @@ fn entry_screen(entry: Entry<'_>, view: EntryView, activity: Activity) -> Screen
     }
 }
 
-/// All of an entry's rows, each wrapped to the screen's width: a login's username and password
-/// under their labels, or a text item's lines.
+/// Each key's hint in an entry: up and down only where they would change something.
+fn entry_hints(entry: Entry<'_>, view: EntryView) -> Hints {
+    let select = match (entry.content, view.cursor, view.password) {
+        (Content::Login { .. }, LoginItem::Reveal, Password::Hidden) => "show",
+        (Content::Login { .. }, LoginItem::Reveal, Password::Shown) => "hide",
+        (Content::Login { .. }, LoginItem::Username | LoginItem::Tab | LoginItem::Password, _)
+        | (Content::Text(_), _, _) => "send",
+    };
+    let hint_if_moves = |moved: EntryView, hint| {
+        let first = |view: EntryView| view.first_row_within(row_count(entry, view.password));
+        if moved.cursor == view.cursor && first(moved) == first(view) {
+            ""
+        } else {
+            hint
+        }
+    };
+    Hints {
+        up: hint_if_moves(view.up(entry), "up"),
+        down: hint_if_moves(view.down(entry), "down"),
+        select,
+        back: "back",
+    }
+}
+
+fn row_count(entry: Entry<'_>, password: Password) -> usize {
+    entry_rows(entry, password).count()
+}
+
+/// All of an entry's rows, each wrapped to the screen's width: a login's username, a tab, the
+/// show/hide row and the password, or a text item's lines.
 fn entry_rows(entry: Entry<'_>, password: Password) -> impl Iterator<Item = Row<'_>> {
     match entry.content {
         Content::Login {
             username,
             password: secret,
-        } => {
-            let shown_password = match password {
-                Password::Hidden => HIDDEN_PASSWORD,
-                Password::Shown => secret,
-            };
-            EntryRows::Login(login_rows(username, shown_password))
-        }
+        } => EntryRows::Login(login_rows(username, secret, password)),
         Content::Text(text) => EntryRows::Text(text_rows(text)),
     }
 }
 
 fn login_rows<'text>(
     username: &'text str,
-    shown_password: &'text str,
+    secret: &'text str,
+    password: Password,
 ) -> impl Iterator<Item = Row<'text>> {
+    let (reveal, shown_password) = match password {
+        Password::Hidden => ("show password", HIDDEN_PASSWORD),
+        Password::Shown => ("hide password", secret),
+    };
+    let username_rows =
+        Wrapped::new(username).map(|row| Row::plain(row).of_item(LoginItem::Username));
+    let password_rows =
+        Wrapped::new(shown_password).map(|row| Row::plain(row).of_item(LoginItem::Password));
     core::iter::once(Row::label("user"))
-        .chain(Wrapped::new(username).map(Row::plain))
-        .chain(core::iter::once(Row::label("password")))
-        .chain(Wrapped::new(shown_password).map(Row::plain))
+        .chain(username_rows)
+        .chain(core::iter::once(
+            Row::plain("[tab]").of_item(LoginItem::Tab),
+        ))
+        .chain(core::iter::once(
+            Row::label(reveal).of_item(LoginItem::Reveal),
+        ))
+        .chain(password_rows)
 }
 
 /// A text's lines; a final newline ends the last line rather than starting an empty one.
@@ -804,40 +1055,119 @@ mod tests {
         assert_eq!(menu.view, View::Home);
     }
 
+    fn cursor(menu: &QuickMenu) -> LoginItem {
+        match menu.view {
+            View::Entry(view) => view.cursor,
+            View::Home | View::List => panic!("not in an entry"),
+        }
+    }
+
+    fn first_row(menu: &QuickMenu, store: &Store) -> usize {
+        match menu.view {
+            View::Entry(view) => {
+                let entry = menu.entry(store).unwrap();
+                view.first_row_within(row_count(entry, view.password))
+            }
+            View::Home | View::List => panic!("not in an entry"),
+        }
+    }
+
+    fn selected_rows(screen: &Screen<'_>) -> Vec<String> {
+        (0..screen.rows.len())
+            .map(|index| screen.rows.get(index).unwrap())
+            .filter(|row| row.style == RowStyle::Selected)
+            .map(|row| String::from(row.text))
+            .collect()
+    }
+
     #[test]
-    fn an_opened_login_hides_its_password_until_select_is_pressed() {
+    fn an_opened_login_highlights_the_username_and_hides_the_password() {
         let store = examples();
         let mut menu = QuickMenu::new();
         press_all(&mut menu, &store, &[Key::Select, Key::Select]);
-        let hidden = menu.screen(&store);
-        assert_eq!(hidden.title, "Example");
+        let screen = menu.screen(&store);
+        assert_eq!(screen.title, "Example");
         assert_eq!(
-            row_texts(&hidden),
-            ["user", "hello", "password", "********"]
+            row_texts(&screen),
+            ["user", "hello", "[tab]", "show password", "********"]
         );
-
-        assert_eq!(menu.press(Key::Select, &store), Response::Redraw);
-        let shown = menu.screen(&store);
-        assert_eq!(row_texts(&shown), ["user", "hello", "password", "world"]);
-        assert_eq!(shown.hints.select, "hide");
+        assert_eq!(selected_rows(&screen), ["hello"]);
+        assert_eq!(
+            (screen.hints.up, screen.hints.down, screen.hints.select),
+            ("", "down", "send")
+        );
     }
 
     #[test]
-    fn back_returns_to_the_list_and_hides_the_password_again() {
+    fn sending_a_login_is_select_three_times() {
         let store = examples();
         let mut menu = QuickMenu::new();
-        let keys = [Key::Select, Key::Down, Key::Select, Key::Select, Key::Back];
-        assert_eq!(press_all(&mut menu, &store, &keys), Response::Redraw);
-        assert_eq!(
-            menu.screen(&store).rows.get(1).unwrap().style,
-            RowStyle::Selected
-        );
-        menu.press(Key::Select, &store);
-        assert_eq!(row_texts(&menu.screen(&store))[3], HIDDEN_PASSWORD);
+        press_all(&mut menu, &store, &[Key::Select, Key::Select]);
+        let mut typed = Vec::new();
+        for _ in 0..3 {
+            let Response::Type(request) = menu.press(Key::Select, &store) else {
+                panic!("select should ask to type");
+            };
+            typed.push(request.text(&store).unwrap());
+            menu.typing_started();
+            assert_eq!(
+                menu.typing_ended(TypingEnd::Finished, &store),
+                Redraw::Needed
+            );
+        }
+        assert_eq!(typed, ["hello", "\t", "world"]);
+        assert_eq!(cursor(&menu), LoginItem::Password);
     }
 
     #[test]
-    fn a_text_item_shows_its_lines_and_select_asks_to_type_it() {
+    fn up_and_down_move_the_highlight_over_each_part() {
+        let store = examples();
+        let mut menu = QuickMenu::new();
+        press_all(&mut menu, &store, &[Key::Select, Key::Select]);
+        let mut highlighted = vec![selected_rows(&menu.screen(&store))];
+        while menu.press(Key::Down, &store) == Response::Redraw {
+            highlighted.push(selected_rows(&menu.screen(&store)));
+        }
+        assert_eq!(
+            highlighted,
+            [["hello"], ["[tab]"], ["show password"], ["********"]]
+        );
+        assert_eq!(menu.screen(&store).hints.down, "");
+        press_all(&mut menu, &store, &[Key::Up, Key::Up, Key::Up]);
+        assert_eq!(cursor(&menu), LoginItem::Username);
+        assert_eq!(menu.press(Key::Up, &store), Response::Unchanged);
+    }
+
+    #[test]
+    fn the_show_row_shows_and_hides_the_password() {
+        let store = examples();
+        let mut menu = QuickMenu::new();
+        press_all(
+            &mut menu,
+            &store,
+            &[Key::Select, Key::Select, Key::Down, Key::Down],
+        );
+        assert_eq!(menu.screen(&store).hints.select, "show");
+        assert_eq!(menu.press(Key::Select, &store), Response::Redraw);
+        let screen = menu.screen(&store);
+        assert_eq!(row_texts(&screen)[3..], ["hide password", "world"]);
+        assert_eq!(screen.hints.select, "hide");
+        press_all(&mut menu, &store, &[Key::Back, Key::Select]);
+        assert_eq!(row_texts(&menu.screen(&store))[4], HIDDEN_PASSWORD);
+    }
+
+    #[test]
+    fn stopped_typing_in_a_login_leaves_the_highlight_where_it_was() {
+        let store = examples();
+        let mut menu = QuickMenu::new();
+        press_all(&mut menu, &store, &[Key::Select, Key::Select, Key::Select]);
+        menu.typing_started();
+        menu.typing_ended(TypingEnd::Stopped, &store);
+        assert_eq!(cursor(&menu), LoginItem::Username);
+    }
+
+    #[test]
+    fn a_text_item_shows_its_lines_and_select_sends_it() {
         let store = examples();
         let mut menu = QuickMenu::new();
         let keys = [Key::Down, Key::Select, Key::Down, Key::Select];
@@ -845,33 +1175,42 @@ mod tests {
         let screen = menu.screen(&store);
         assert_eq!(screen.title, "Shopping list");
         assert_eq!(row_texts(&screen), ["eggs", "flour", "milk"]);
-        assert_eq!(screen.hints.select, "type");
-        assert_eq!(menu.press(Key::Select, &store), Response::TypeText(1));
+        assert_eq!(selected_rows(&screen), Vec::<String>::new());
+        assert_eq!(screen.hints.select, "send");
+        let request = TypeRequest {
+            kind: Kind::Text,
+            index: 1,
+            part: Part::Text,
+        };
+        assert_eq!(menu.press(Key::Select, &store), Response::Type(request));
+        assert_eq!(request.text(&store), Some("eggs\nflour\nmilk\n"));
     }
 
     #[test]
     fn while_typing_any_key_asks_to_stop() {
         let store = examples();
         let mut menu = QuickMenu::new();
-        press_all(&mut menu, &store, &[Key::Down, Key::Select, Key::Select]);
-        assert_eq!(menu.set_activity(Activity::Typing), Redraw::Needed);
+        press_all(&mut menu, &store, &[Key::Select, Key::Select]);
+        menu.typing_started();
         assert_eq!(menu.screen(&store).hints, Hints::TYPING);
-        assert_eq!(menu.press(Key::Back, &store), Response::StopTyping);
-        assert_eq!(menu.set_activity(Activity::Idle), Redraw::Needed);
-        assert_eq!(menu.set_activity(Activity::Idle), Redraw::NotNeeded);
+        assert_eq!(menu.press(Key::Down, &store), Response::StopTyping);
+        assert_eq!(cursor(&menu), LoginItem::Username);
     }
 
     #[test]
-    fn when_typing_ends_the_menu_returns_to_the_list_of_text_items() {
+    fn when_typing_a_text_item_ends_the_menu_returns_to_the_list() {
         let store = examples();
         let mut menu = QuickMenu::new();
         let keys = [Key::Down, Key::Select, Key::Down, Key::Select, Key::Select];
-        assert_eq!(press_all(&mut menu, &store, &keys), Response::TypeText(1));
-        menu.set_activity(Activity::Typing);
-        assert_eq!(menu.set_activity(Activity::Idle), Redraw::Needed);
+        press_all(&mut menu, &store, &keys);
+        menu.typing_started();
+        assert_eq!(
+            menu.typing_ended(TypingEnd::Finished, &store),
+            Redraw::Needed
+        );
         let screen = menu.screen(&store);
         assert_eq!(screen.title, "Text items");
-        assert_eq!(screen.rows.get(1).unwrap().style, RowStyle::Selected);
+        assert_eq!(selected_rows(&screen), ["Shopping list"]);
         assert_eq!(screen.hints, Hints::LIST);
     }
 
@@ -908,7 +1247,7 @@ mod tests {
         assert_eq!(screen.rows.get(ROWS - 1).unwrap().style, RowStyle::Selected);
     }
 
-    fn longest_entry() -> Store {
+    fn longest_login() -> Store {
         let username = "u".repeat(MAX_USERNAME_BYTES);
         let password = "p".repeat(MAX_PASSWORD_BYTES);
         let mut store = EntryStore::new();
@@ -918,82 +1257,98 @@ mod tests {
         store
     }
 
-    #[test]
-    fn a_short_entry_does_not_scroll() {
-        let store = examples();
-        let mut menu = QuickMenu::new();
-        press_all(&mut menu, &store, &[Key::Select, Key::Select]);
-        assert_eq!(menu.press(Key::Down, &store), Response::Unchanged);
-        assert_eq!(menu.screen(&store).hints.up, "");
-        assert_eq!(menu.screen(&store).hints.down, "");
-    }
-
-    fn shown_first_row(menu: &QuickMenu, row_count: usize) -> usize {
-        match menu.view {
-            View::Entry(view) => view.first_row_within(row_count),
-            View::Home | View::List => panic!("not in an entry"),
-        }
-    }
-
-    fn all_rows(store: &Store) -> Vec<String> {
-        entry_rows(store.get(Kind::Login, 0).unwrap(), Password::Shown)
+    fn all_rows(store: &Store, password: Password) -> Vec<String> {
+        entry_rows(store.get(Kind::Login, 0).unwrap(), password)
             .map(|row| String::from(row.text))
             .collect()
     }
 
-    #[test]
-    fn a_long_entry_scrolls_by_pages_through_every_row() {
-        let store = longest_entry();
-        let all = all_rows(&store);
-        let mut menu = QuickMenu::new();
-        press_all(&mut menu, &store, &[Key::Select, Key::Select, Key::Select]);
-        let mut first = 0;
-        loop {
-            assert_eq!(row_texts(&menu.screen(&store)), all[first..first + ROWS]);
-            if menu.press(Key::Down, &store) == Response::Unchanged {
-                break;
-            }
-            let next_first = shown_first_row(&menu, all.len());
-            assert!(next_first > first && next_first <= first + PAGE_ROWS);
-            first = next_first;
+    /// Presses `key` until nothing changes, checking every screen is a full, gapless window onto
+    /// `all`; returns each screen's first row.
+    fn walk(menu: &mut QuickMenu, store: &Store, key: Key, all: &[String]) -> Vec<usize> {
+        let mut firsts = vec![first_row(menu, store)];
+        while menu.press(key, store) == Response::Redraw {
+            let first = first_row(menu, store);
+            assert_eq!(row_texts(&menu.screen(store)), all[first..first + ROWS]);
+            assert!(first.abs_diff(*firsts.last().unwrap()) <= PAGE_ROWS);
+            firsts.push(first);
         }
+        firsts
+    }
+
+    #[test]
+    fn down_scrolls_through_a_long_username_before_moving_on() {
+        let store = longest_login();
+        let all = all_rows(&store, Password::Hidden);
+        let mut menu = QuickMenu::new();
+        press_all(&mut menu, &store, &[Key::Select, Key::Select]);
+        let firsts = walk(&mut menu, &store, Key::Down, &all);
         assert_eq!(
-            first + ROWS,
+            *firsts.last().unwrap() + ROWS,
             all.len(),
-            "the last page ends at the last row"
+            "ends at the last row"
         );
+        assert_eq!(cursor(&menu), LoginItem::Password);
+        let back_up = walk(&mut menu, &store, Key::Up, &all);
+        assert_eq!(*back_up.last().unwrap(), 0);
+        assert_eq!(cursor(&menu), LoginItem::Username);
+    }
+
+    #[test]
+    fn a_shown_long_password_scrolls_to_its_end() {
+        let store = longest_login();
+        let all = all_rows(&store, Password::Shown);
+        let mut menu = QuickMenu::new();
+        press_all(&mut menu, &store, &[Key::Select, Key::Select]);
+        while cursor(&menu) != LoginItem::Reveal {
+            menu.press(Key::Down, &store);
+        }
+        menu.press(Key::Select, &store);
+        assert!(selected_rows(&menu.screen(&store)) == ["hide password"]);
+        let firsts = walk(&mut menu, &store, Key::Down, &all);
+        assert_eq!(*firsts.last().unwrap() + ROWS, all.len());
         assert_eq!(menu.screen(&store).hints.down, "");
-        assert_eq!(menu.screen(&store).hints.up, "up");
+    }
+
+    #[test]
+    fn a_long_text_item_scrolls_by_pages_and_back() {
+        let text = "line\n".repeat(30);
+        let mut store = Store::new();
+        store.add(&Entry::text("long", &text)).unwrap();
+        let all: Vec<String> = text_rows(&text).map(|row| String::from(row.text)).collect();
+        let mut menu = QuickMenu::new();
+        press_all(&mut menu, &store, &[Key::Down, Key::Select, Key::Select]);
+        let firsts = walk(&mut menu, &store, Key::Down, &all);
+        assert_eq!(*firsts.last().unwrap() + ROWS, all.len());
+        assert_eq!(*walk(&mut menu, &store, Key::Up, &all).last().unwrap(), 0);
     }
 
     #[test]
     fn the_longest_fields_wrap_whole_into_rows_that_fit() {
-        let all = all_rows(&longest_entry());
-        let password_start = all.iter().position(|row| row == "password").unwrap();
-        assert_eq!(
-            all[1..password_start].concat(),
-            "u".repeat(MAX_USERNAME_BYTES)
-        );
-        assert_eq!(
-            all[password_start + 1..].concat(),
-            "p".repeat(MAX_PASSWORD_BYTES)
-        );
+        let all = all_rows(&longest_login(), Password::Shown);
+        let tab = all.iter().position(|row| row == "[tab]").unwrap();
+        assert_eq!(all[1..tab].concat(), "u".repeat(MAX_USERNAME_BYTES));
+        assert_eq!(all[tab + 2..].concat(), "p".repeat(MAX_PASSWORD_BYTES));
         assert!(all.iter().all(|row| row.chars().count() <= COLUMNS));
     }
 
     #[test]
     fn hiding_the_password_while_scrolled_keeps_the_screen_full() {
-        let store = longest_entry();
+        let store = longest_login();
         let mut menu = QuickMenu::new();
-        press_all(&mut menu, &store, &[Key::Select, Key::Select, Key::Select]);
+        press_all(&mut menu, &store, &[Key::Select, Key::Select]);
+        while cursor(&menu) != LoginItem::Reveal {
+            menu.press(Key::Down, &store);
+        }
+        menu.press(Key::Select, &store);
         while menu.press(Key::Down, &store) == Response::Redraw {}
+        while cursor(&menu) != LoginItem::Reveal {
+            menu.press(Key::Up, &store);
+        }
         menu.press(Key::Select, &store);
         let rows = row_texts(&menu.screen(&store));
         assert_eq!(rows.len(), ROWS);
         assert_eq!(rows.last().unwrap(), HIDDEN_PASSWORD);
-        assert_eq!(menu.screen(&store).hints.down, "");
-        while menu.press(Key::Up, &store) == Response::Redraw {}
-        assert_eq!(row_texts(&menu.screen(&store))[0], "user");
     }
 
     #[test]

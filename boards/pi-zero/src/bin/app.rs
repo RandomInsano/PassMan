@@ -1,7 +1,8 @@
 //! The pass_man app: the password manager itself, linked at 0x20_0000 where the loader puts it.
 //!
-//! The Pirate Audio's screen shows the quick menu, worked with the hat's four buttons; a text item
-//! chosen there is typed out over USB as a keyboard, one report per pass of the main loop. Until
+//! The Pirate Audio's screen shows the quick menu, worked with the hat's four buttons; a username,
+//! tab, password or text item sent from there is typed out over USB as a keyboard, one report per
+//! pass of the main loop. Until
 //! there is a vault on the SD card, the entries are the core's made-up examples.
 //!
 //! The console is UART0; on hardware the USB link runs beside it. `reboot` on either restarts the
@@ -15,11 +16,11 @@ use core::cell::RefCell;
 use critical_section::Mutex;
 use pass_man_core::bring_up::{RebootSchedule, WatchdogAction};
 use pass_man_core::command_line::Command;
-use pass_man_core::entry_store::{Content, EntryStore, Kind};
+use pass_man_core::entry_store::EntryStore;
 use pass_man_core::fixed_vec::FixedVec;
 use pass_man_core::keyboard::{Report, Typing, Untypeable};
 use pass_man_core::platform::Clock;
-use pass_man_core::quick_menu::{Activity, Key, QuickMenu, Redraw, Response};
+use pass_man_core::quick_menu::{Key, QuickMenu, Redraw, Response, TypeRequest, TypingEnd};
 use pass_man_pi_zero::console::{Console, KeySend, UartConsole};
 use pass_man_pi_zero::pirate_audio::{self, Display, PirateAudio};
 #[cfg(not(feature = "qemu"))]
@@ -52,15 +53,16 @@ struct Board<'display> {
     menu: QuickMenu,
     /// `None` when the display didn't start; the backlight then keeps blinking.
     display: Option<Display<'display>>,
-    /// The text item being typed, if any.
+    /// What is being typed, if anything.
     typist: Option<Typist>,
 }
 
-/// Typing one text item, read from the entries afresh for every report.
+/// Typing part of an entry, read from the entries afresh for every report.
 struct Typist {
-    /// The item's index among the text items.
-    index: usize,
+    request: TypeRequest,
     typing: Typing,
+    /// How it will have ended once the reports run out.
+    end: TypingEnd,
 }
 
 /// Called by the boot code once the stack and `.bss` are ready.
@@ -131,23 +133,20 @@ fn with_entries<Output>(action: impl FnOnce(&mut Entries) -> Output) -> Option<O
     })
 }
 
-/// The text of text item `index`, if there is one.
-fn text_of(entries: &Entries, index: usize) -> Option<&str> {
-    match entries.get(Kind::Text, index)?.content {
-        Content::Text(text) => Some(text),
-        Content::Login { .. } => None,
-    }
-}
-
 impl Typist {
     fn report(&self, entries: &Entries) -> Option<Report> {
-        self.typing.report(text_of(entries, self.index)?)
+        self.typing.report(self.request.text(entries)?)
     }
 
     fn report_sent(&mut self, entries: &Entries) {
-        if let Some(text) = text_of(entries, self.index) {
+        if let Some(text) = self.request.text(entries) {
             self.typing.report_sent(text);
         }
+    }
+
+    fn stop(&mut self) {
+        self.typing.stop();
+        self.end = TypingEnd::Stopped;
     }
 }
 
@@ -171,31 +170,37 @@ impl Board<'_> {
         let menu = &mut self.menu;
         match with_entries(|entries| menu.press(key, entries)) {
             Some(Response::Redraw) => self.draw_menu(),
-            Some(Response::TypeText(index)) => self.start_typing(index),
+            Some(Response::Type(request)) => self.start_typing(request),
             Some(Response::StopTyping) => {
                 if let Some(typist) = self.typist.as_mut() {
                     log_line!("typing: stopping");
-                    typist.typing.stop();
+                    typist.stop();
                 }
             }
             Some(Response::Unchanged) | None => {}
         }
     }
 
-    /// Starts typing text item `index`, unless it holds a character a US keyboard can't type.
-    fn start_typing(&mut self, index: usize) {
-        let started = with_entries(|entries| text_of(entries, index).map(Typing::start)).flatten();
+    /// Starts typing what `request` names, unless it holds a character a US keyboard can't type.
+    fn start_typing(&mut self, request: TypeRequest) {
+        let started = with_entries(|entries| request.text(entries).map(Typing::start)).flatten();
         match started {
             Some(Ok(typing)) => {
-                log_line!("typing: text item {index}");
-                self.typist = Some(Typist { index, typing });
-                self.set_activity(Activity::Typing);
+                log_line!("typing: {request:?}");
+                self.typist = Some(Typist {
+                    request,
+                    typing,
+                    end: TypingEnd::Finished,
+                });
+                if self.menu.typing_started() == Redraw::Needed {
+                    self.draw_menu();
+                }
             }
             Some(Err(Untypeable { byte_offset })) => log_line!(
-                "typing: text item {index} has a character a US keyboard can't type at byte \
+                "typing: {request:?} has a character a US keyboard can't type at byte \
                  {byte_offset}; nothing typed"
             ),
-            None => log_line!("typing: no text item {index}"),
+            None => log_line!("typing: {request:?} is not there"),
         }
     }
 
@@ -205,8 +210,13 @@ impl Board<'_> {
             return;
         };
         let Some(report) = with_entries(|entries| typist.report(entries)).flatten() else {
-            log_line!("typing: done, {} bytes typed", typist.typing.typed_bytes());
-            return self.finish_typing();
+            log_line!(
+                "typing: {:?}, {} bytes typed",
+                typist.end,
+                typist.typing.typed_bytes()
+            );
+            let end = typist.end;
+            return self.finish_typing(end);
         };
         match consoles.send_key_report(&report) {
             KeySend::Sent => {
@@ -215,18 +225,15 @@ impl Board<'_> {
             KeySend::Busy => {}
             KeySend::NoKeyboard => {
                 log_line!("typing: no USB keyboard here");
-                self.finish_typing();
+                self.finish_typing(TypingEnd::Stopped);
             }
         }
     }
 
-    fn finish_typing(&mut self) {
+    fn finish_typing(&mut self, end: TypingEnd) {
         self.typist = None;
-        self.set_activity(Activity::Idle);
-    }
-
-    fn set_activity(&mut self, activity: Activity) {
-        if self.menu.set_activity(activity) == Redraw::Needed {
+        let menu = &mut self.menu;
+        if with_entries(|entries| menu.typing_ended(end, entries)) == Some(Redraw::Needed) {
             self.draw_menu();
         }
     }
