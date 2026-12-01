@@ -1,15 +1,24 @@
 //! The pass_man app: the password manager itself, linked at 0x20_0000 where the loader puts it.
 //!
+//! The Pirate Audio's screen shows the quick menu, worked with the hat's four buttons. Until there
+//! is a vault on the SD card, the entries are the core's made-up examples.
+//!
 //! The console is UART0; on hardware the USB link runs beside it. `reboot` on either restarts the
 //! board into the loader, which is how `tools/deploy.sh` installs a new build. During bring-up the
 //! board also reboots on its own every two minutes.
 #![no_std]
 #![no_main]
 
+use core::cell::RefCell;
+
+use critical_section::Mutex;
 use pass_man_core::bring_up::{RebootSchedule, WatchdogAction};
 use pass_man_core::command_line::Command;
+use pass_man_core::entry_store::EntryStore;
+use pass_man_core::platform::Clock;
+use pass_man_core::quick_menu::{QuickMenu, Redraw};
 use pass_man_pi_zero::console::{Console, UartConsole};
-use pass_man_pi_zero::pirate_audio::PirateAudio;
+use pass_man_pi_zero::pirate_audio::{self, Display, PirateAudio};
 #[cfg(not(feature = "qemu"))]
 use pass_man_pi_zero::status_light::Blink;
 use pass_man_pi_zero::status_light::StatusLights;
@@ -18,13 +27,26 @@ use pass_man_pi_zero::uart::Uart;
 use pass_man_pi_zero::watchdog::Watchdog;
 use pass_man_pi_zero::{HANG_TIMEOUT_MICROS, log_line};
 
+/// Room for entries, packed; at most 2 KiB each, so at least a hundred fit.
+const ENTRY_STORE_BYTES: usize = 256 * 1024;
+/// Pixels `mipidsi` gathers per SPI write.
+const DISPLAY_BUFFER_BYTES: usize = 512;
+
+type Entries = EntryStore<ENTRY_STORE_BYTES>;
+
+/// The entries live in `.bss`, not on the 32 KiB stack.
+static ENTRIES: Mutex<RefCell<Entries>> = Mutex::new(RefCell::new(EntryStore::new()));
+
 /// Everything the main loop services besides the consoles.
-struct Board {
+struct Board<'display> {
     timer: SystemTimer,
     watchdog: Watchdog,
     schedule: RebootSchedule,
     hat: PirateAudio,
     lights: StatusLights,
+    menu: QuickMenu,
+    /// `None` when the display didn't start; the backlight then keeps blinking.
+    display: Option<Display<'display>>,
 }
 
 /// Called by the boot code once the stack and `.bss` are ready.
@@ -39,23 +61,93 @@ extern "C" fn boot_main() -> ! {
         env!("CARGO_PKG_VERSION")
     );
     let schedule = RebootSchedule::start(&timer, RebootSchedule::DEFAULT_REBOOT_AFTER_MICROS);
-    let lights = StatusLights::init();
+    let mut lights = StatusLights::init();
     let hat = PirateAudio::init(&mut timer);
+    let uart = UartConsole::new(Uart::init(&mut timer));
+    add_example_entries();
+    let mut display_buffer = [0_u8; DISPLAY_BUFFER_BYTES];
+    let display = start_display(&mut display_buffer, &mut timer, &mut lights);
     let mut board = Board {
         timer,
         watchdog,
         schedule,
         hat,
         lights,
+        menu: QuickMenu::new(),
+        display,
     };
-    let uart = UartConsole::new(Uart::init(&mut timer));
+    board.draw_menu();
     start_consoles(&mut board, uart)
+}
+
+fn add_example_entries() {
+    match with_entries(Entries::add_examples) {
+        Some(Ok(())) => log_line!("entries: loaded the examples"),
+        Some(Err(error)) => log_line!("entries: examples refused: {error:?}"),
+        None => log_line!("entries: store busy"),
+    }
+}
+
+/// Starts the display and lights it; `None` (logged) if it doesn't answer.
+fn start_display<'buffer>(
+    buffer: &'buffer mut [u8],
+    timer: &mut SystemTimer,
+    lights: &mut StatusLights,
+) -> Option<Display<'buffer>> {
+    match pirate_audio::start_display(buffer, timer) {
+        Ok(display) => {
+            lights.light_display();
+            log_line!("display: started");
+            Some(display)
+        }
+        Err(error) => {
+            log_line!("display: did not start: {error:?}");
+            None
+        }
+    }
+}
+
+/// Runs `action` on the entries; `None` if they are already borrowed (cannot happen while interrupts
+/// stay off).
+fn with_entries<Output>(action: impl FnOnce(&mut Entries) -> Output) -> Option<Output> {
+    critical_section::with(|section| {
+        let mut entries = ENTRIES.borrow(section).try_borrow_mut().ok()?;
+        Some(action(&mut entries))
+    })
+}
+
+impl Board<'_> {
+    /// Passes button presses to the menu and redraws when it changed.
+    fn service_hat(&mut self) {
+        let now_micros = self.timer.now_micros();
+        let menu = &mut self.menu;
+        let mut redraw = Redraw::NotNeeded;
+        self.hat.poll(now_micros, |key| {
+            log_line!("key: {key:?}");
+            if with_entries(|entries| menu.press(key, entries)) == Some(Redraw::Needed) {
+                redraw = Redraw::Needed;
+            }
+        });
+        if redraw == Redraw::Needed {
+            self.draw_menu();
+        }
+    }
+
+    fn draw_menu(&mut self) {
+        let Some(display) = self.display.as_mut() else {
+            return;
+        };
+        let menu = self.menu;
+        if let Some(Err(error)) = with_entries(|entries| menu.draw(entries, display)) {
+            log_line!("display: drawing failed: {error:?}");
+        }
+    }
 }
 
 /// Starts the USB link beside the UART console and runs the main loop with both. If the USB core
 /// can't be powered or isn't the expected one, the lights blink fast and the UART runs alone.
 #[cfg(not(feature = "qemu"))]
-fn start_consoles(board: &mut Board, mut uart: UartConsole) -> ! {
+fn start_consoles(board: &mut Board<'_>, mut uart: UartConsole) -> ! {
     use pass_man_pi_zero::console::UsbLink;
     use pass_man_pi_zero::dwc2::{self, Dwc2Bus};
 
@@ -75,12 +167,12 @@ fn start_consoles(board: &mut Board, mut uart: UartConsole) -> ! {
 }
 
 #[cfg(feature = "qemu")]
-fn start_consoles(board: &mut Board, mut uart: UartConsole) -> ! {
+fn start_consoles(board: &mut Board<'_>, mut uart: UartConsole) -> ! {
     run(board, &mut uart)
 }
 
 /// The main loop: keep the watchdog fed until the bring-up reboot, service the consoles and the hat.
-fn run(board: &mut Board, consoles: &mut impl Console) -> ! {
+fn run(board: &mut Board<'_>, consoles: &mut impl Console) -> ! {
     loop {
         if board.schedule.decide(&board.timer) == WatchdogAction::Reset {
             reboot(
@@ -90,7 +182,7 @@ fn run(board: &mut Board, consoles: &mut impl Console) -> ! {
             );
         }
         board.watchdog.feed(HANG_TIMEOUT_MICROS);
-        board.hat.poll();
+        board.service_hat();
         board.lights.poll(&board.timer);
         match consoles.poll() {
             Some(Command::Reboot) => reboot(board, consoles, "rebooting on request"),
@@ -102,7 +194,7 @@ fn run(board: &mut Board, consoles: &mut impl Console) -> ! {
 }
 
 /// Logs `reason`, sends the whole log, and resets the board.
-fn reboot(board: &mut Board, consoles: &mut impl Console, reason: &str) -> ! {
+fn reboot(board: &mut Board<'_>, consoles: &mut impl Console, reason: &str) -> ! {
     log_line!("{reason}");
     consoles.flush();
     board.watchdog.reset_now()

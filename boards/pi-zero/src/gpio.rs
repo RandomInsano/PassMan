@@ -16,7 +16,7 @@ pub struct Line(u8);
 pub enum Function {
     Input,
     Output,
-    /// UART0 on GPIO 14/15.
+    /// UART0 on GPIO 14/15, SPI0 on GPIO 7-11.
     Alternate0,
 }
 

@@ -19,6 +19,7 @@ pub mod interrupts;
 pub mod mailbox;
 pub mod mmio;
 pub mod pirate_audio;
+pub mod spi;
 pub mod status_light;
 pub mod timer;
 pub mod uart;

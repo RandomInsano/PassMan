@@ -101,7 +101,8 @@ mechanically, add it to `clippy.toml`, the `core/src/lib.rs` lints or `ci/check-
   `ci/check-boards.sh` builds without the feature last, so `target/` never holds a QEMU image for `deploy.sh`.
 - The `qemu` feature also leaves out the mailbox and USB driver: the USB driver is only ever exercised on
   hardware. Its bring-up log lines start with `usb:` (register snapshot at connect, bus resets, enumeration speed,
-  every SETUP packet, interrupt-status changes). The backlight blinks fast if power-on or probe failed.
+  every SETUP packet, interrupt-status changes). The lights blink fast if power-on or probe failed (the
+  backlight only while the display is down; once the display starts, the backlight stays lit).
 - USB bring-up (2026-11-30 to 12-01): with the Pirate Audio fitted, every hub tried gave xHCI result 4 (USB
   transaction error) on macOS's first `SET_ADDRESS`, and the Pi's boot ROM babbled on the same paths. With the hat
   off (2026-12-01) the same driver enumerated cleanly at full speed on the same dock port and echoed CDC data. The
@@ -116,7 +117,9 @@ mechanically, add it to `clippy.toml`, the `core/src/lib.rs` lints or `ci/check-
   that VBUS/B-session-valid needs no override on the Pi Zero (Linux sets none for `brcm,bcm2835-usb`). The VID/PID
   is pid.codes' test pair 1209:0001, for private testing only.
 - With the MMU off all memory is strongly ordered, where LDREX/STREX may never succeed. Plain atomic loads and
-  stores are fine (usb-device only uses those); don't add atomic read-modify-write until the MMU is on.
+  stores are fine (usb-device only uses those); don't add atomic read-modify-write until the MMU is on. That rules
+  out `static_cell` (`portable-atomic` uses native LDREX/STREX on ARMv6 even with `critical-section`): large
+  state such as the entries goes in a `static` `critical_section::Mutex<RefCell<_>>`, as in `log.rs`.
 - QEMU doesn't model GPIO pulls: every button reads pressed there.
 - `rpiboot` USB boot was tried and abandoned (2026-11-30): the boot ROM babbled through every hub tried. The
   loader replaced it.

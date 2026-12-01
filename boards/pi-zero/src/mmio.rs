@@ -80,6 +80,15 @@ pub mod uart0 {
     pub const INTERRUPT_CLEAR: Register = Register::at(0x20_1044);
 }
 
+/// SPI0, the "SPI master" (datasheet section 10.5): the Pirate Audio's display.
+pub mod spi0 {
+    use super::Register;
+
+    pub const CONTROL_STATUS: Register = Register::at(0x20_4000);
+    pub const FIFO: Register = Register::at(0x20_4004);
+    pub const CLOCK_DIVIDER: Register = Register::at(0x20_4008);
+}
+
 /// The free-running 1 MHz system timer (datasheet section 12).
 pub mod system_timer {
     use super::Register;

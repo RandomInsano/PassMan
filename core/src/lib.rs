@@ -67,7 +67,10 @@
 pub mod bring_up;
 pub mod command_line;
 pub mod crc32;
+pub mod debounce;
+pub mod entry_store;
 pub mod fixed_vec;
 pub mod image_transfer;
 pub mod log_buffer;
 pub mod platform;
+pub mod quick_menu;

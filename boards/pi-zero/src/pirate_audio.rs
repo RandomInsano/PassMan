@@ -2,12 +2,40 @@
 //!
 //! Pins (BCM numbers, from pinout.xyz): buttons A 5, B 6, X 16, Y 24 (20 on older boards); display
 //! chip select CE1 (7), data/command 9, MOSI 10, clock 11, backlight 13; I2S 18, 19, 21; amp enable
-//! 25. The display driver comes next.
+//! 25. The display is driven by `mipidsi` through `embedded-hal-bus`'s `ExclusiveDevice`, with
+//! chip select as a plain GPIO output; the backlight belongs to [`crate::status_light`].
+
+use core::convert::Infallible;
 
 use embedded_hal::delay::DelayNs;
 use embedded_hal::digital::InputPin;
+use embedded_hal_bus::spi::{DeviceError, ExclusiveDevice};
+use mipidsi::interface::{SpiError as InterfaceError, SpiInterface};
+use mipidsi::models::ST7789;
+use mipidsi::options::{ColorInversion, Orientation, Rotation};
+use mipidsi::{Builder, InitError, NoResetPin};
+use pass_man_core::debounce::{Debouncer, Level};
+use pass_man_core::quick_menu::Key;
 
-use crate::gpio::{Input, Line, Pull};
+use crate::gpio::{Input, Line, Output, Pull};
+use crate::spi::{Spi0, SpiError};
+use crate::timer::SystemTimer;
+
+/// The display panel's size in pixels, both ways.
+const DISPLAY_PIXELS: u16 = 240;
+
+/// The display's SPI device: SPI0 with GPIO 7 as chip select.
+pub type DisplaySpi = ExclusiveDevice<Spi0, Output, SystemTimer>;
+
+/// The display, ready for `embedded-graphics`; `'buffer` is the SPI interface's pixel buffer.
+pub type Display<'buffer> =
+    mipidsi::Display<SpiInterface<'buffer, DisplaySpi, Output>, ST7789, NoResetPin>;
+
+/// A failed write to the display.
+pub type DisplayError = InterfaceError<DeviceError<SpiError, Infallible>, Infallible>;
+
+/// Why the display did not start.
+pub type DisplayStartError = InitError<DisplayError, Infallible>;
 
 /// The hat's buttons by position, display facing you (letters printed on the board in brackets).
 #[derive(Debug, Clone, Copy)]
@@ -28,10 +56,10 @@ enum ButtonName {
 struct Button {
     name: ButtonName,
     pin: Input,
-    was_pressed: bool,
+    debouncer: Debouncer,
 }
 
-/// The hat's pins in use.
+/// The hat's button pins.
 #[derive(Debug)]
 pub struct PirateAudio {
     buttons: [Button; 5],
@@ -55,6 +83,16 @@ impl ButtonName {
             Self::BottomRightOlderBoards => Line::fixed::<20>(),
         }
     }
+
+    /// The menu key beside the button: the menu's keys sit at the screen's corners.
+    const fn key(self) -> Key {
+        match self {
+            Self::TopLeft => Key::Up,
+            Self::BottomLeft => Key::Down,
+            Self::TopRight => Key::Select,
+            Self::BottomRight | Self::BottomRightOlderBoards => Key::Back,
+        }
+    }
 }
 
 impl Button {
@@ -64,33 +102,62 @@ impl Button {
         Self {
             name,
             pin,
-            was_pressed: false,
+            debouncer: Debouncer::new(),
         }
     }
 
-    /// Whether the button went down since the last call.
-    fn newly_pressed(&mut self) -> bool {
-        let pressed = self.pin.is_low().unwrap_or(false);
-        let newly = pressed && !self.was_pressed;
-        self.was_pressed = pressed;
-        newly
+    /// Whether the button settled into pressed with this reading.
+    fn newly_pressed(&mut self, now_micros: u64) -> bool {
+        let level = match self.pin.is_low() {
+            Ok(true) => Level::Pressed,
+            Ok(false) | Err(_) => Level::Released,
+        };
+        self.debouncer.sample(level, now_micros) == Some(Level::Pressed)
     }
 }
 
 impl PirateAudio {
-    /// Claims the hat's button pins. The backlight belongs to [`crate::status_light`].
+    /// Claims the hat's button pins.
     pub fn init(delay: &mut impl DelayNs) -> Self {
         Self {
             buttons: ButtonName::ALL.map(|name| Button::new(name, delay)),
         }
     }
 
-    /// Logs button presses. Call often.
-    pub fn poll(&mut self) {
+    /// Reads every button at `now_micros` and calls `on_press` with the key of each one that was
+    /// just pressed (debounced, once per press). Call often.
+    pub fn poll(&mut self, now_micros: u64, mut on_press: impl FnMut(Key)) {
         for button in &mut self.buttons {
-            if button.newly_pressed() {
-                log_line!("button {:?} pressed", button.name);
+            if button.newly_pressed(now_micros) {
+                on_press(button.name.key());
             }
         }
     }
+}
+
+/// Starts the display: SPI0, chip select on GPIO 7, data/command on GPIO 9, then `mipidsi`'s
+/// ST7789 set-up (a software reset, as the hat wires no reset line; about 300 ms of waits).
+/// `buffer` holds pixels between SPI writes; 512 bytes is plenty.
+///
+/// The panel is 240×240 in the ST7789's 240×320 memory, colours inverted, turned 90° so the
+/// buttons sit left and right of the text, as in Pimoroni's own examples.
+///
+/// # Errors
+/// [`DisplayStartError`] if SPI stalls (no peripheral, as in QEMU) or the configuration is refused.
+pub fn start_display<'buffer>(
+    buffer: &'buffer mut [u8],
+    timer: &mut SystemTimer,
+) -> Result<Display<'buffer>, DisplayStartError> {
+    let chip_select = Output::new(Line::fixed::<7>());
+    let data_command = Output::new(Line::fixed::<9>());
+    let spi = match ExclusiveDevice::new(Spi0::init(*timer), chip_select, *timer) {
+        Ok(spi) => spi,
+        Err(never) => match never {},
+    };
+    let interface = SpiInterface::new(spi, data_command, buffer);
+    Builder::new(ST7789, interface)
+        .display_size(DISPLAY_PIXELS, DISPLAY_PIXELS)
+        .invert_colors(ColorInversion::Inverted)
+        .orientation(Orientation::new().rotate(Rotation::Deg90))
+        .init(timer)
 }

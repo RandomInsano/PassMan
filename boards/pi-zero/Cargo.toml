@@ -29,6 +29,8 @@ embedded-hal = "1.0.0"
 critical-section = { version = "1.2.0", features = ["restore-state-u32"] }
 usb-device = "0.3.2"
 usbd-serial = "0.2.2"
+mipidsi = { version = "0.10", default-features = false }
+embedded-hal-bus = { version = "0.3", default-features = false }
 
 [features]
 # Build for QEMU's raspi0 model: the console is UART0 (QEMU has no USB device controller), and the
