@@ -33,6 +33,18 @@ Wire a 3.3 V USB-serial adapter to GPIO 14/15 and ground as `docs/serial-wiring.
 TX and RX crossed; adapter VCC unconnected), then open it with `screen /dev/cu.usbserial-* 115200`. The log
 since boot appears as soon as the firmware runs; lines starting `usb:` follow the USB link's bring-up.
 
+## The keyboard
+
+The app is also a USB keyboard (it types text items out). macOS opens its Keyboard Setup Assistant for a
+keyboard whose layout it doesn't know; to tell it once, per Mac, that pass_man is an ANSI (US) keyboard:
+
+```
+sudo defaults write /Library/Preferences/com.apple.keyboardtype keyboardtype -dict-add "1-4617-33" -int 40
+```
+
+The key is the product ID, vendor ID and HID country code in decimal (0x0001, 0x1209, US = 0x21, from
+`boards/pi-zero/src/console.rs`); 40 means ANSI. A new VID/PID needs a new entry.
+
 ## Deploying over USB
 
 Once, set up the SD card: run `tools/pi-zero-image.sh` and copy everything in `target/pi-zero-boot/`
