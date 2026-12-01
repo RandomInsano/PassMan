@@ -75,3 +75,4 @@ pub mod log_buffer;
 pub mod platform;
 pub mod quick_menu;
 pub mod shell;
+pub mod vault;

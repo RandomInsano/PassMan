@@ -344,12 +344,12 @@ fn run(board: &mut Board<'_>, consoles: &mut impl Console) -> ! {
         let mut action = Action::Nothing;
         consoles.poll(&mut |byte| match (type_into_shell(byte), action) {
             (Action::Nothing, _) | (_, Action::Reboot) => {}
-            (later @ (Action::Reboot | Action::EntriesChanged), _) => action = later,
+            (later @ (Action::Reboot | Action::Saved(_) | Action::Removed(_)), _) => action = later,
         });
         board.service_typing(consoles);
         match action {
             Action::Reboot => reboot(board, consoles, "rebooting on request"),
-            Action::EntriesChanged => board.entries_changed(),
+            Action::Saved(_) | Action::Removed(_) => board.entries_changed(),
             Action::Nothing => {}
         }
     }

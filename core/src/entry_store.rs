@@ -1,12 +1,15 @@
 //! The entries held in memory, packed into one fixed buffer and read through borrowed views.
 //!
 //! An entry is a login (username and password) or a text item: multi-line text to read on screen or
-//! type out. Each is a record of a kind byte, three little-endian 16-bit lengths and three fields
+//! type out. Each is encoded as a kind byte, three little-endian 16-bit lengths and three fields
 //! (name, username, password; or name, text and an empty field), so short entries take little room
 //! and the store needs no per-entry capacity. Fields are bounded by the `MAX_*_BYTES` constants; an
 //! entry that doesn't fit is refused, never cut down. The buffer is zeroed when the store is dropped.
 //!
-//! Until the encrypted vault on storage exists, the firmware fills the store with [`EXAMPLES`].
+//! Each stored record starts with the entry's [`EntryId`], which outlasts edits and is what the
+//! vault files the entry under; the store keeps records in order of id. [`encode`] and [`decode`]
+//! give an entry's canonical form without the id, which the vault seals. [`EXAMPLES`] are made-up
+//! entries for tests and demonstrations.
 
 use zeroize::Zeroize;
 
@@ -23,8 +26,14 @@ pub const MAX_TEXT_BYTES: usize = 32 * 1024;
 const LENGTH_BYTES: usize = 2;
 /// Fields in every record.
 const FIELDS: usize = 3;
-/// Bytes before each record's fields: the kind, then one length per field.
+/// Bytes before an encoded entry's fields: the kind, then one length per field.
 const HEADER_BYTES: usize = 1 + FIELDS * LENGTH_BYTES;
+/// Bytes of an entry's id at the start of each stored record.
+const ID_BYTES: usize = 4;
+/// The longest encoded entry (see [`encode`]): a text item at its limit.
+pub const MAX_ENCODED_BYTES: usize = HEADER_BYTES + MAX_NAME_BYTES + MAX_TEXT_BYTES;
+/// The first id [`EntryStore::add`] hands out; lower ones are left for the vault's own records.
+pub const FIRST_ENTRY_ID: u32 = 16;
 
 /// Made-up entries to try the menu with before there is a vault. None of them is a real account.
 pub const EXAMPLES: [Entry<'static>; 5] = [
@@ -60,7 +69,13 @@ pub enum AddError {
     StoreFull,
     /// There is no entry at the index given.
     NoSuchEntry,
+    /// Every entry id has been used.
+    OutOfIds,
 }
+
+/// An entry's lasting identity: kept through edits, never reused while the store lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct EntryId(pub u32);
 
 /// The kinds of entry, each listed on its own in the menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,16 +116,17 @@ struct RecordSpan {
     end: usize,
 }
 
-/// Entries packed into `BYTES` bytes.
+/// Entries packed into `BYTES` bytes, in order of id.
 pub struct EntryStore<const BYTES: usize> {
     bytes: [u8; BYTES],
     used: usize,
     count: usize,
+    next_id: u32,
 }
 
-/// The store's entries in the order they were added.
+/// The store's entries with their ids, in order of id.
 #[derive(Debug, Clone)]
-pub struct Entries<'store> {
+pub struct Records<'store> {
     rest: &'store [u8],
 }
 
@@ -186,40 +202,84 @@ impl<const BYTES: usize> EntryStore<BYTES> {
             bytes: [0; BYTES],
             used: 0,
             count: 0,
+            next_id: FIRST_ENTRY_ID,
         }
     }
 
-    /// Adds `entry` after the others.
+    /// Adds `entry` after the others, with a new id.
     ///
     /// # Errors
     /// An [`AddError`] names the field that is empty or too long, or says the store is full; the
     /// store is unchanged.
-    pub fn add(&mut self, entry: &Entry<'_>) -> Result<(), AddError> {
+    pub fn add(&mut self, entry: &Entry<'_>) -> Result<EntryId, AddError> {
+        let id = EntryId(self.next_id);
+        let next_id = self.next_id.checked_add(1).ok_or(AddError::OutOfIds)?;
         let header = record_header(entry)?;
-        self.splice(self.used, self.used, &record_pieces(&header, entry))?;
+        let id_bytes = id.0.to_le_bytes();
+        let pieces = record_pieces(&id_bytes, &header, entry);
+        self.splice(self.used, self.used, &pieces)?;
         self.count = self.count.saturating_add(1);
+        self.next_id = next_id;
+        Ok(id)
+    }
+
+    /// Puts `entry` under `id`: in place of the entry with that id, or among the others in order
+    /// of id. For loading a store back; later ids from [`Self::add`] follow it.
+    ///
+    /// # Errors
+    /// As [`Self::add`]; the store is unchanged.
+    pub fn insert(&mut self, id: EntryId, entry: &Entry<'_>) -> Result<(), AddError> {
+        if let Some(index) = self.position_of(id) {
+            return self.replace(index, entry);
+        }
+        let header = record_header(entry)?;
+        let next_id = self
+            .next_id
+            .max(id.0.checked_add(1).ok_or(AddError::OutOfIds)?);
+        let at = self
+            .spans()
+            .find(|(later, _)| *later > id)
+            .map_or(self.used, |(_, span)| span.start);
+        let id_bytes = id.0.to_le_bytes();
+        self.splice(at, at, &record_pieces(&id_bytes, &header, entry))?;
+        self.count = self.count.saturating_add(1);
+        self.next_id = next_id;
         Ok(())
     }
 
-    /// Puts `entry` in place of the entry at `index` (in the order of [`Self::entries`]).
+    /// Puts `entry` in place of the entry at `index` (in the order of [`Self::entries`]), keeping
+    /// its id.
     ///
     /// # Errors
     /// As [`Self::add`], or [`AddError::NoSuchEntry`]; the store is unchanged.
     pub fn replace(&mut self, index: usize, entry: &Entry<'_>) -> Result<(), AddError> {
         let header = record_header(entry)?;
-        let span = self.record_span(index).ok_or(AddError::NoSuchEntry)?;
-        self.splice(span.start, span.end, &record_pieces(&header, entry))
+        let (id, span) = self.spans().nth(index).ok_or(AddError::NoSuchEntry)?;
+        let id_bytes = id.0.to_le_bytes();
+        self.splice(
+            span.start,
+            span.end,
+            &record_pieces(&id_bytes, &header, entry),
+        )
     }
 
-    /// Removes the entry at `index` (in the order of [`Self::entries`]); its bytes are zeroed.
+    /// Removes the entry at `index` (in the order of [`Self::entries`]) and returns its id; its
+    /// bytes are zeroed.
     ///
     /// # Errors
     /// [`AddError::NoSuchEntry`]; the store is unchanged.
-    pub fn remove(&mut self, index: usize) -> Result<(), AddError> {
-        let span = self.record_span(index).ok_or(AddError::NoSuchEntry)?;
+    pub fn remove(&mut self, index: usize) -> Result<EntryId, AddError> {
+        let (id, span) = self.spans().nth(index).ok_or(AddError::NoSuchEntry)?;
         self.splice(span.start, span.end, &[])?;
         self.count = self.count.saturating_sub(1);
-        Ok(())
+        Ok(id)
+    }
+
+    /// Removes every entry, zeroing the buffer; ids carry on from where they were.
+    pub fn clear(&mut self) {
+        self.bytes.zeroize();
+        self.used = 0;
+        self.count = 0;
     }
 
     /// The entry at `index` among all entries, in the order of [`Self::entries`].
@@ -227,15 +287,35 @@ impl<const BYTES: usize> EntryStore<BYTES> {
         self.entries().nth(index)
     }
 
-    /// Where the record at `index` lies in the buffer.
-    fn record_span(&self, index: usize) -> Option<RecordSpan> {
-        let used = self.bytes.get(..self.used)?;
-        let mut start = 0_usize;
-        for _ in 0..index {
-            start = start.checked_add(record_length(used.get(start..)?)?)?;
+    /// The id of the entry at `index`.
+    pub fn id_of(&self, index: usize) -> Option<EntryId> {
+        self.records().nth(index).map(|(id, _)| id)
+    }
+
+    /// Where the entry with `id` is, in the order of [`Self::entries`].
+    pub fn position_of(&self, id: EntryId) -> Option<usize> {
+        self.records().position(|(other, _)| other == id)
+    }
+
+    /// Every entry with its id, in order of id.
+    pub fn records(&self) -> Records<'_> {
+        Records {
+            rest: self.bytes.get(..self.used).unwrap_or_default(),
         }
-        let end = start.checked_add(record_length(used.get(start..)?)?)?;
-        Some(RecordSpan { start, end })
+    }
+
+    /// Each record's id and where it lies in the buffer.
+    fn spans(&self) -> impl Iterator<Item = (EntryId, RecordSpan)> + '_ {
+        let used = self.bytes.get(..self.used).unwrap_or_default();
+        let mut start = 0_usize;
+        core::iter::from_fn(move || {
+            let rest = used.get(start..)?;
+            let (id, _) = rest.split_first_chunk::<ID_BYTES>()?;
+            let end = start.checked_add(record_length(rest)?)?;
+            let span = RecordSpan { start, end };
+            start = end;
+            Some((EntryId(u32::from_le_bytes(*id)), span))
+        })
     }
 
     /// Replaces the bytes from `start` up to `end` with `pieces`, moving later records to fit and
@@ -271,14 +351,14 @@ impl<const BYTES: usize> EntryStore<BYTES> {
     /// # Errors
     /// As [`Self::add`]; entries before the refused one stay added.
     pub fn add_examples(&mut self) -> Result<(), AddError> {
-        EXAMPLES.iter().try_for_each(|entry| self.add(entry))
+        EXAMPLES
+            .iter()
+            .try_for_each(|entry| self.add(entry).map(|_| ()))
     }
 
-    /// Every entry, first added first.
-    pub fn entries(&self) -> Entries<'_> {
-        Entries {
-            rest: self.bytes.get(..self.used).unwrap_or_default(),
-        }
+    /// Every entry, in order of id (the order they were added).
+    pub fn entries(&self) -> impl Iterator<Item = Entry<'_>> + Clone {
+        self.records().map(|(_, entry)| entry)
     }
 
     /// Entries of one kind, first added first.
@@ -307,26 +387,16 @@ impl<const BYTES: usize> EntryStore<BYTES> {
     }
 }
 
-impl<'store> Iterator for Entries<'store> {
-    type Item = Entry<'store>;
+impl<'store> Iterator for Records<'store> {
+    type Item = (EntryId, Entry<'store>);
 
-    fn next(&mut self) -> Option<Entry<'store>> {
-        let (&kind_code, mut rest) = self.rest.split_first()?;
-        let kind = Kind::from_code(kind_code)?;
-        let lengths = [
-            take_length(&mut rest)?,
-            take_length(&mut rest)?,
-            take_length(&mut rest)?,
-        ];
-        let [name_length, first_length, second_length] = lengths;
-        let name = take_field(&mut rest, name_length)?;
-        let first = take_field(&mut rest, first_length)?;
-        let second = take_field(&mut rest, second_length)?;
-        self.rest = rest;
-        Some(match kind {
-            Kind::Login => Entry::login(name, first, second),
-            Kind::Text => Entry::text(name, first),
-        })
+    fn next(&mut self) -> Option<(EntryId, Entry<'store>)> {
+        let (id, rest) = self.rest.split_first_chunk::<ID_BYTES>()?;
+        let length = encoded_length(rest)?;
+        let (encoded, tail) = rest.split_at_checked(length)?;
+        let entry = decode(encoded)?;
+        self.rest = tail;
+        Some((EntryId(u32::from_le_bytes(*id)), entry))
     }
 }
 
@@ -348,6 +418,7 @@ impl<const BYTES: usize> core::fmt::Debug for EntryStore<BYTES> {
             .debug_struct("EntryStore")
             .field("count", &self.count)
             .field("used", &self.used)
+            .field("next_id", &self.next_id)
             .finish_non_exhaustive()
     }
 }
@@ -373,6 +444,47 @@ impl core::fmt::Debug for Content<'_> {
     }
 }
 
+/// Writes `entry` into the start of `out` in its canonical form: the kind, three little-endian
+/// 16-bit field lengths, then the fields. Returns how many bytes that took.
+///
+/// # Errors
+/// As [`EntryStore::add`] for the fields; [`AddError::StoreFull`] if `out` is too short.
+pub fn encode(entry: &Entry<'_>, out: &mut [u8]) -> Result<usize, AddError> {
+    let header = record_header(entry)?;
+    let [name, first, second] = entry.fields();
+    let pieces = [
+        header.as_slice(),
+        name.as_bytes(),
+        first.as_bytes(),
+        second.as_bytes(),
+    ];
+    let length = pieces.iter().map(|piece| piece.len()).sum::<usize>();
+    copy_pieces(out.get_mut(..length).ok_or(AddError::StoreFull)?, &pieces);
+    Ok(length)
+}
+
+/// The entry `bytes` hold in the form [`encode`] writes, if they hold exactly one valid entry
+/// within every limit.
+pub fn decode(bytes: &[u8]) -> Option<Entry<'_>> {
+    let (&kind_code, mut rest) = bytes.split_first()?;
+    let kind = Kind::from_code(kind_code)?;
+    let lengths = [
+        take_length(&mut rest)?,
+        take_length(&mut rest)?,
+        take_length(&mut rest)?,
+    ];
+    let [name_length, first_length, second_length] = lengths;
+    let name = take_field(&mut rest, name_length)?;
+    let first = take_field(&mut rest, first_length)?;
+    let second = take_field(&mut rest, second_length)?;
+    let entry = match kind {
+        Kind::Login => Entry::login(name, first, second),
+        Kind::Text if second.is_empty() => Entry::text(name, first),
+        Kind::Text => return None,
+    };
+    (rest.is_empty() && record_header(&entry).is_ok()).then_some(entry)
+}
+
 /// The header of `entry`'s record, after checking every field.
 fn record_header(entry: &Entry<'_>) -> Result<[u8; HEADER_BYTES], AddError> {
     if entry.name.is_empty() {
@@ -394,13 +506,15 @@ fn record_header(entry: &Entry<'_>) -> Result<[u8; HEADER_BYTES], AddError> {
     ])
 }
 
-/// The pieces of `entry`'s record, in order.
+/// The pieces of a stored record, in order: id, header, fields.
 fn record_pieces<'piece>(
+    id: &'piece [u8; ID_BYTES],
     header: &'piece [u8; HEADER_BYTES],
     entry: &Entry<'piece>,
-) -> [&'piece [u8]; 4] {
+) -> [&'piece [u8]; 5] {
     let [name, first, second] = entry.fields();
     [
+        id.as_slice(),
         header.as_slice(),
         name.as_bytes(),
         first.as_bytes(),
@@ -408,8 +522,13 @@ fn record_pieces<'piece>(
     ]
 }
 
-/// The length of the record at the start of `bytes`, from its header.
+/// The length of the stored record (id and encoded entry) at the start of `bytes`.
 fn record_length(bytes: &[u8]) -> Option<usize> {
+    ID_BYTES.checked_add(encoded_length(bytes.get(ID_BYTES..)?)?)
+}
+
+/// The length of the encoded entry at the start of `bytes`, from its header.
+fn encoded_length(bytes: &[u8]) -> Option<usize> {
     let mut rest = bytes.get(1..)?;
     let lengths = [
         take_length(&mut rest)?,
@@ -437,7 +556,7 @@ fn take_length(rest: &mut &[u8]) -> Option<u16> {
 }
 
 /// Writes `pieces` one after another into `record`, which is exactly their total length.
-fn copy_pieces(record: &mut [u8], pieces: &[&[u8]]) {
+pub(crate) fn copy_pieces(record: &mut [u8], pieces: &[&[u8]]) {
     let mut rest = record;
     for piece in pieces {
         let Some((target, tail)) = rest.split_at_mut_checked(piece.len()) else {
@@ -512,9 +631,9 @@ mod tests {
 
     #[test]
     fn a_full_store_refuses_the_entry_that_does_not_fit() {
-        let mut store = EntryStore::<16>::new();
+        let mut store = EntryStore::<20>::new();
         let entry = Entry::login("abc", "de", "fgh");
-        assert_eq!(store.add(&entry), Ok(()));
+        assert_eq!(store.add(&entry), Ok(EntryId(FIRST_ENTRY_ID)));
         assert_eq!(store.add(&entry), Err(AddError::StoreFull));
         assert_eq!(store.entries().collect::<Vec<_>>(), [entry]);
     }
@@ -535,7 +654,7 @@ mod tests {
 
     #[test]
     fn replacing_and_removing_keep_the_other_entries_in_order() {
-        let mut store = EntryStore::<256>::new();
+        let mut store = EntryStore::<512>::new();
         store.add_examples().unwrap();
         store
             .replace(1, &Entry::text("Mail", "now a note"))
@@ -570,6 +689,54 @@ mod tests {
         store.remove(0).unwrap();
         assert!(store.bytes.iter().all(|&byte| byte == 0));
         assert!(store.is_empty());
+    }
+
+    #[test]
+    fn ids_last_through_edits_and_loading_keeps_them_in_order() {
+        let mut store = EntryStore::<512>::new();
+        store.add_examples().unwrap();
+        assert_eq!(store.id_of(0), Some(EntryId(16)));
+        store
+            .replace(0, &Entry::login("Changed", "u", "p"))
+            .unwrap();
+        assert_eq!(store.id_of(0), Some(EntryId(16)));
+        assert_eq!(store.remove(1), Ok(EntryId(17)));
+        assert_eq!(store.position_of(EntryId(18)), Some(1));
+
+        let mut loaded = EntryStore::<512>::new();
+        for (id, entry) in store.records().collect::<Vec<_>>().into_iter().rev() {
+            loaded.insert(id, &entry).unwrap();
+        }
+        assert_eq!(
+            loaded.records().collect::<Vec<_>>(),
+            store.records().collect::<Vec<_>>()
+        );
+        assert_eq!(loaded.add(&EXAMPLES[0]), Ok(EntryId(21)));
+    }
+
+    #[test]
+    fn inserting_an_id_that_is_there_replaces_it() {
+        let mut store = EntryStore::<256>::new();
+        store.insert(EntryId(40), &Entry::text("old", "a")).unwrap();
+        store.insert(EntryId(40), &Entry::text("new", "b")).unwrap();
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.nth(0), Some(Entry::text("new", "b")));
+    }
+
+    #[test]
+    fn encode_and_decode_round_trip_and_decode_refuses_anything_else() {
+        let mut buffer = [0_u8; 128];
+        for entry in &EXAMPLES {
+            let length = encode(entry, &mut buffer).unwrap();
+            assert_eq!(decode(&buffer[..length]), Some(*entry));
+            assert_eq!(decode(&buffer[..length - 1]), None);
+        }
+        let length = encode(&EXAMPLES[0], &mut buffer).unwrap();
+        buffer[length] = 0;
+        assert_eq!(decode(&buffer[..=length]), None, "trailing bytes");
+        buffer[0] = 7;
+        assert_eq!(decode(&buffer[..length]), None, "unknown kind");
+        assert_eq!(encode(&EXAMPLES[3], &mut [0; 8]), Err(AddError::StoreFull));
     }
 
     #[test]

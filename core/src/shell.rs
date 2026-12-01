@@ -13,8 +13,8 @@ use core::fmt::{self, Write};
 use zeroize::Zeroize;
 
 use crate::entry_store::{
-    AddError, Content, Entry, EntryStore, Kind, MAX_NAME_BYTES, MAX_PASSWORD_BYTES, MAX_TEXT_BYTES,
-    MAX_USERNAME_BYTES,
+    AddError, Content, Entry, EntryId, EntryStore, Kind, MAX_NAME_BYTES, MAX_PASSWORD_BYTES,
+    MAX_TEXT_BYTES, MAX_USERNAME_BYTES,
 };
 
 /// Longest command line, in bytes.
@@ -51,8 +51,11 @@ pub enum Action {
     Nothing,
     /// Restart the device.
     Reboot,
-    /// The entries were changed: anything holding an index into them is out of date.
-    EntriesChanged,
+    /// The entry with this id was added or changed: save it. Anything holding an index into the
+    /// entries is out of date.
+    Saved(EntryId),
+    /// The entry with this id was deleted: forget it. Indexes are out of date, as for `Saved`.
+    Removed(EntryId),
 }
 
 /// The console's state: what is being typed and what it is for.
@@ -359,9 +362,9 @@ impl Shell {
         let answer = self.command.as_bytes().trim_ascii();
         let confirmed = answer == b"y" || answer == b"yes";
         let action = match confirmed.then(|| entries.remove(index)) {
-            Some(Ok(())) => {
+            Some(Ok(id)) => {
                 terminal.write(b"deleted\n");
-                Action::EntriesChanged
+                Action::Removed(id)
             }
             Some(Err(error)) => {
                 refused(error, terminal);
@@ -426,7 +429,9 @@ impl Shell {
     ) -> Action {
         let result = match (self.draft.entry(), self.draft.target) {
             (Some(entry), Target::New) => entries.add(&entry),
-            (Some(entry), Target::Existing(index)) => entries.replace(index, &entry),
+            (Some(entry), Target::Existing(index)) => entries
+                .replace(index, &entry)
+                .and_then(|()| entries.id_of(index).ok_or(AddError::NoSuchEntry)),
             (None, _) => {
                 terminal.write(b"not saved: it is not valid UTF-8\n");
                 self.back_to_commands(terminal);
@@ -434,9 +439,9 @@ impl Shell {
             }
         };
         let action = match result {
-            Ok(()) => {
+            Ok(id) => {
                 terminal.write(b"saved\n");
-                Action::EntriesChanged
+                Action::Saved(id)
             }
             Err(error) => {
                 refused(error, terminal);
@@ -731,6 +736,7 @@ fn refused(error: AddError, terminal: &mut impl Terminal) {
         AddError::TextTooLong => "the text is too long",
         AddError::StoreFull => "there is no room left",
         AddError::NoSuchEntry => "that entry is gone",
+        AddError::OutOfIds => "every entry number has been used",
     };
     let _ = writeln!(Out(terminal), "not saved: {reason}");
 }
@@ -827,7 +833,7 @@ mod tests {
         let shown = session.type_text("add login\rBank\rme\rs3cret\r");
         assert!(shown.contains("name: Bank\nuser: me\npassword (not shown): \nsaved\n> "));
         assert!(!shown.contains("s3cret"));
-        assert_eq!(session.actions, [Action::EntriesChanged]);
+        assert_eq!(session.actions, [Action::Saved(EntryId(21))]);
         assert_eq!(
             session.entries.nth(5),
             Some(Entry::login("Bank", "me", "s3cret"))
@@ -871,7 +877,7 @@ mod tests {
         assert_eq!(session.entries.len(), 5);
         session.type_text("delete 2\ry\r");
         assert_eq!(session.entries.len(), 4);
-        assert_eq!(session.actions, [Action::EntriesChanged]);
+        assert_eq!(session.actions, [Action::Removed(EntryId(17))]);
     }
 
     #[test]
