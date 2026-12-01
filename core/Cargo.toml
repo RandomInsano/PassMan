@@ -1,0 +1,8 @@
+[package]
+name = "pass_man_core"
+version = "0.1.0"
+edition = "2024"
+description = "Hardware-independent logic of the pass_man password manager; no_std, no heap"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
