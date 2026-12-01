@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Lints and builds each board crate for its own target, then boots the Pi Zero loader in QEMU with
+# the app in memory (as the GPU firmware's initramfs would put it) and checks that the loader hands
+# over and the app reaches its banner. Bash 3.2 compatible (macOS).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+root=$PWD
+release=boards/pi-zero/target/armv6-none-eabihf/release
+
+(
+  cd boards/pi-zero
+  CLIPPY_CONF_DIR=$root cargo clippy --locked --release --all-targets -- -D warnings
+  CLIPPY_CONF_DIR=$root cargo clippy --locked --release --all-targets --features qemu -- -D warnings
+  cargo build --locked --release --features qemu
+)
+
+# QEMU has no timeout of its own and macOS has no `timeout`: kill it after a few seconds.
+log=$(mktemp)
+qemu-system-arm -M raspi0 -display none -serial stdio -monitor none -no-reboot \
+  -kernel "$release/loader" -device "loader,file=$release/app" >"$log" 2>&1 &
+qemu=$!
+perl -e 'sleep 3'
+kill "$qemu" 2>/dev/null || true
+wait "$qemu" 2>/dev/null || true
+for expected in 'loader: starting the app' 'pass_man .* on Raspberry Pi Zero'; do
+  if ! grep -q "$expected" "$log"; then
+    echo "QEMU boot: no '$expected' on UART0. Output was:" >&2
+    cat "$log" >&2
+    rm -f "$log"
+    exit 1
+  fi
+done
+rm -f "$log"
+
+# Leave hardware builds (watchdog armed, USB on) as the last ones, so deploy never sends QEMU's.
+(cd boards/pi-zero && cargo build --locked --release)

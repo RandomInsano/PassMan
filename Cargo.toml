@@ -1,0 +1,5 @@
+[workspace]
+resolver = "3"
+members = ["core"]
+# Each board builds for its own target with its own .cargo/config.toml and lockfile; see boards/.
+exclude = ["boards"]

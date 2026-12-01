@@ -1,0 +1,60 @@
+# Building
+
+Tools the scripts need, and one block to install them:
+
+- `rustup` with stable, plus the `nightly-2026-09-02` toolchain with `rust-src` and `clippy` (the Pi Zero's
+  `armv6-none-eabihf` is a tier-3 target with no prebuilt `core`), and `llvm-tools` on stable for `llvm-objcopy`.
+- `jq` (Claude Code hooks), `qemu-system-arm` (QEMU boot check), `curl` and `shasum` (GPU firmware download).
+- `python3` (for `tools/deploy.py`; standard library only).
+
+```sh
+brew install jq qemu
+rustup toolchain install nightly-2026-09-02 --component rust-src clippy
+rustup component add llvm-tools --toolchain stable
+```
+
+## Day to day
+
+- `ci/check-all.sh`: everything a commit must pass, including a QEMU boot.
+- `cargo test`: the core's tests, on the host.
+- `cd boards/pi-zero && cargo run --release --features qemu --bin app`: boot the app in QEMU with the console on this terminal
+  (Ctrl-A then X to quit). The `qemu` feature puts the console on UART0, because QEMU has no USB device
+  controller, and stops the firmware from arming the watchdog to catch hangs, because QEMU resets the moment
+  it is armed. The two-minute reboot still happens. The USB driver can only be tested on hardware.
+
+## The consoles
+
+With the app running, `screen /dev/cu.usbmodemapp1 115200` shows its log since boot (up to 4 KiB) and takes
+commands (`reboot`). No extra wiring; works with the Pirate Audio fitted.
+
+Without USB, or to see the loader's log too, use the serial console:
+
+Wire a 3.3 V USB-serial adapter to GPIO 14/15 and ground as `docs/serial-wiring.html` shows (pins 6, 8, 10;
+TX and RX crossed; adapter VCC unconnected), then open it with `screen /dev/cu.usbserial-* 115200`. The log
+since boot appears as soon as the firmware runs; lines starting `usb:` follow the USB link's bring-up.
+
+## Deploying over USB
+
+Once, set up the SD card: run `tools/pi-zero-image.sh` and copy everything in `target/pi-zero-boot/`
+(`bootcode.bin`, `start.elf`, `fixup.dat`, `config.txt`, `loader.img`, `app.img`) to the card's FAT partition.
+Delete any old `kernel.img` there.
+
+Then, with the Pi's **USB** port (the inner one, not PWR) connected to this machine:
+
+- `tools/deploy.sh` builds the app, asks the running app to `reboot` over its USB port
+  (`/dev/cu.usbmodemapp1`), waits for the loader (`/dev/cu.usbmodemloader1`) and sends the new app. The loader
+  answers `OK` and starts it. If the app isn't reachable, power-cycle the Pi or wait for its two-minute reboot.
+- `tools/deploy.sh --serve` keeps sending the build at every reboot until Ctrl-C.
+- Only the app travels over USB. A change to the loader needs `loader.img` copied to the card again.
+
+The loader waits 5 seconds for an image (30 once the host opens its port), then starts the app already in
+memory: the one sent last, or `app.img` from the card. Its log, and the app's, is on the serial console.
+
+`tools/pi-zero-image.sh` downloads the GPU firmware (`bootcode.bin`, `start.elf`, `fixup.dat`) from the
+`raspberrypi/firmware` release pinned in the script, and checks it against `boards/pi-zero/firmware.sha256`.
+To move to a newer release, change the tag, delete `target/pi-firmware-*`, download, review, and
+regenerate the sums with `shasum -a 256 bootcode.bin start.elf fixup.dat`.
+
+## Standalone (later)
+
+Copy the contents of `target/pi-zero-boot/` onto the SD card; the card's `app.img` is what runs without a host.

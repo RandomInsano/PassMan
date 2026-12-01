@@ -1,0 +1,4 @@
+[build]
+# Keep build output in this repo, overriding any user-level target-dir (shared dirs have served one
+# crate another's artifacts).
+target-dir = "target"

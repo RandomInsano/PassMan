@@ -1,0 +1,11 @@
+# Readability limits (CLAUDE.md "Code").
+too-many-arguments-threshold = 5
+too-many-lines-threshold = 30
+cognitive-complexity-threshold = 10
+# No boolean flag arguments; use an enum.
+max-fn-params-bools = 0
+# No single-letter names except trivial loop indices.
+allowed-idents-below-min-chars = ["i", "j"]
+# Stack overflow on bare metal is not a clean error: the ESP32-C6 main stack is small.
+array-size-threshold = 2048
+stack-size-threshold = 8192
