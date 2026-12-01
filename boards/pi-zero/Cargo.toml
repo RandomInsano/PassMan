@@ -33,6 +33,11 @@ mipidsi = { version = "0.10", default-features = false }
 embedded-hal-bus = { version = "0.3", default-features = false }
 usbd-hid = "0.10"
 embedded-sdmmc = { version = "0.10", default-features = false }
+sequential-storage = { version = "8", default-features = false }
+embedded-storage-async = "0.4"
+embassy-futures = { version = "0.1", default-features = false }
+argon2 = { version = "0.6", default-features = false, features = ["zeroize"] }
+zeroize = { version = "1.8", default-features = false }
 
 [features]
 # Build for QEMU's raspi0 model: the console is UART0 (QEMU has no USB device controller), and the

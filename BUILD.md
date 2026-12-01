@@ -27,8 +27,15 @@ rustup component add llvm-tools --toolchain stable
 ## The consoles
 
 With the app running, `screen /dev/cu.usbmodemapp1 115200` shows its log since boot (up to 64 KiB) and takes
-the console's commands (`help` lists them: list, show, add, edit, delete, reboot). No extra wiring; works
-with the Pirate Audio fitted. Both consoles share one session.
+the console's commands (`help` lists them). No extra wiring; works with the Pirate Audio fitted. Both consoles
+share one session.
+
+The entries live in an encrypted vault, `VAULT.BIN` on the SD card's boot partition (made, empty, at the first
+start with a card). On a card without a vault, type `setup`: it asks for a recovery passphrase (12 characters or
+more) and a PIN (8 of the letters A, B, X, Y, as the hat's keys are marked), each twice. After that the screen
+asks for the PIN at every start; `unlock` on the console takes the passphrase instead. Ten wrong PINs in a row
+turn the PIN off until `unlock` and `pin` set a new one. Without the passphrase and the PIN nothing opens the
+vault; keep the passphrase safe.
 
 Without USB, or to see the loader's log too, use the serial console:
 

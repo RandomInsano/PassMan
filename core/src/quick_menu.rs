@@ -17,8 +17,11 @@ use embedded_graphics::prelude::{DrawTarget, Point, RgbColor, Size};
 use embedded_graphics::primitives::Rectangle;
 use embedded_graphics::text::{Baseline, Text};
 
+use zeroize::Zeroize;
+
 use crate::entry_store::{Content, Entry, EntryStore, Kind};
 use crate::fixed_vec::FixedVec;
+use crate::vault::{PIN_LENGTH, PIN_SYMBOLS};
 
 /// Screen width and height in pixels.
 const SCREEN_PIXELS: i32 = 240;
@@ -40,6 +43,32 @@ const ROWS_BOTTOM: i32 = ROWS_TOP + 9 * ROW_HEIGHT;
 const BOTTOM_HINTS_TOP: i32 = SCREEN_PIXELS - HINTS_HEIGHT;
 /// Space between the screen's edge and the corner hints.
 const MARGIN: i32 = 2;
+/// How much of a PIN is pressed, by number of presses.
+const PIN_PROGRESS: [&str; PIN_LENGTH + 1] = [
+    "_ _ _ _ _ _ _ _",
+    "* _ _ _ _ _ _ _",
+    "* * _ _ _ _ _ _",
+    "* * * _ _ _ _ _",
+    "* * * * _ _ _ _",
+    "* * * * * _ _ _",
+    "* * * * * * _ _",
+    "* * * * * * * _",
+    "* * * * * * * *",
+];
+/// What a wrong PIN leaves, by tries left: one for each of
+/// [`crate::vault::MAX_PIN_FAILURES`].
+const TRIES_LEFT: [&str; 10] = [
+    "wrong PIN: no tries left",
+    "wrong PIN: 1 try left",
+    "wrong PIN: 2 tries left",
+    "wrong PIN: 3 tries left",
+    "wrong PIN: 4 tries left",
+    "wrong PIN: 5 tries left",
+    "wrong PIN: 6 tries left",
+    "wrong PIN: 7 tries left",
+    "wrong PIN: 8 tries left",
+    "wrong PIN: 9 tries left",
+];
 /// Shown in place of a hidden password; always the same length, so it says nothing about the real
 /// one.
 const HIDDEN_PASSWORD: &str = "********";
@@ -64,7 +93,7 @@ pub enum Key {
 }
 
 /// What the board should do after a key press.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Response {
     /// Nothing: the screen is still current.
     Unchanged,
@@ -74,6 +103,45 @@ pub enum Response {
     Type(TypeRequest),
     /// Stop the typing under way; [`QuickMenu::typing_ended`] follows once it has stopped.
     StopTyping,
+    /// A whole PIN was pressed on the lock screen: try it, then [`QuickMenu::set_gate`].
+    Pin(Pin),
+}
+
+/// Whether the menu may show entries; the board sets it with [`QuickMenu::set_gate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gate {
+    /// There is no vault yet: the screen points to the console's `setup`.
+    NeedsSetup,
+    /// The vault is locked: the screen takes a PIN, with this note.
+    Locked(LockNote),
+    /// The entries can be shown.
+    Open,
+}
+
+/// What the lock screen says besides asking for the PIN.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockNote {
+    /// Nothing: waiting for the PIN.
+    Ready,
+    /// The last PIN was wrong; this many tries remain.
+    WrongPin {
+        /// Tries before the PIN turns off.
+        tries_left: u8,
+    },
+    /// Too many wrong PINs: only the console's passphrase opens the vault now. Keys do nothing.
+    PinOff,
+    /// A PIN is being checked. Keys do nothing.
+    Checking,
+}
+
+/// A PIN as pressed: [`PIN_LENGTH`] letters from [`PIN_SYMBOLS`]. Zeroed when dropped; never shown.
+#[derive(PartialEq, Eq)]
+pub struct Pin([u8; PIN_LENGTH]);
+
+/// The presses of a PIN so far.
+struct PinPad {
+    presses: [u8; PIN_LENGTH],
+    count: usize,
 }
 
 /// Something to type: part of one entry.
@@ -127,8 +195,8 @@ enum Activity {
     Typing,
 }
 
-/// Where the menu is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Where the menu is. Not `Copy`: it holds a PIN while one is being pressed.
+#[derive(Debug)]
 pub struct QuickMenu {
     /// The kind of entry chosen on the home screen.
     section: Kind,
@@ -136,6 +204,8 @@ pub struct QuickMenu {
     selected: usize,
     view: View,
     activity: Activity,
+    gate: Gate,
+    pin_pad: PinPad,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -268,7 +338,33 @@ impl QuickMenu {
             selected: 0,
             view: View::Home,
             activity: Activity::Idle,
+            gate: Gate::Open,
+            pin_pad: PinPad::EMPTY,
         }
+    }
+
+    /// Back to the home screen, keeping the gate: for when the entries changed under the menu.
+    pub fn go_home(&mut self) -> Redraw {
+        self.section = Kind::Login;
+        self.selected = 0;
+        self.view = View::Home;
+        Redraw::Needed
+    }
+
+    /// Sets what the menu may show. Opening starts from the home screen; any PIN half pressed is
+    /// forgotten.
+    pub fn set_gate(&mut self, gate: Gate) -> Redraw {
+        if gate == self.gate {
+            return Redraw::NotNeeded;
+        }
+        self.pin_pad.clear();
+        if gate == Gate::Open {
+            self.section = Kind::Login;
+            self.selected = 0;
+            self.view = View::Home;
+        }
+        self.gate = gate;
+        Redraw::Needed
     }
 
     /// Acts on `key`. On the home screen up and down choose logins or text items and select opens
@@ -278,10 +374,15 @@ impl QuickMenu {
     /// highlighted part or shows or hides the password; in a text item up and down scroll a page
     /// and select sends the text; back returns to the list. While typing, any key asks to stop.
     pub fn press<const BYTES: usize>(&mut self, key: Key, entries: &EntryStore<BYTES>) -> Response {
+        match self.gate {
+            Gate::Open => {}
+            Gate::NeedsSetup => return Response::Unchanged,
+            Gate::Locked(note) => return self.press_pin(key, note),
+        }
         if self.activity == Activity::Typing {
             return Response::StopTyping;
         }
-        let before = *self;
+        let before = self.position();
         match self.view {
             View::Home => self.press_home(key),
             View::List => self.press_list(key, entries.count_of(self.section)),
@@ -291,10 +392,30 @@ impl QuickMenu {
                 }
             }
         }
-        if *self == before {
+        if self.position() == before {
             Response::Unchanged
         } else {
             Response::Redraw
+        }
+    }
+
+    /// Where the menu is, for telling whether a key changed it.
+    const fn position(&self) -> (Kind, usize, View) {
+        (self.section, self.selected, self.view)
+    }
+
+    /// On the lock screen: each key adds its letter; the last press hands the PIN over.
+    fn press_pin(&mut self, key: Key, note: LockNote) -> Response {
+        match note {
+            LockNote::PinOff | LockNote::Checking => return Response::Unchanged,
+            LockNote::Ready | LockNote::WrongPin { .. } => {}
+        }
+        let Some(&symbol) = PIN_SYMBOLS.get(key.position()) else {
+            return Response::Unchanged;
+        };
+        match self.pin_pad.press(symbol) {
+            Some(pin) => Response::Pin(pin),
+            None => Response::Redraw,
         }
     }
 
@@ -399,6 +520,11 @@ impl QuickMenu {
         &self,
         entries: &'store EntryStore<BYTES>,
     ) -> Screen<'store> {
+        match self.gate {
+            Gate::NeedsSetup => return setup_screen(),
+            Gate::Locked(note) => return lock_screen(note, self.pin_pad.count),
+            Gate::Open => {}
+        }
         match (self.view, self.entry(entries)) {
             (View::Home, _) => home_screen(self.section),
             (View::Entry(view), Some(entry)) => entry_screen(entry, view, self.activity),
@@ -684,6 +810,21 @@ impl Hints {
         ..Self::HOME
     };
 
+    const NONE: Self = Self {
+        up: "",
+        down: "",
+        select: "",
+        back: "",
+    };
+
+    /// The PIN letters beside their keys.
+    const PIN: Self = Self {
+        up: "A",
+        down: "B",
+        select: "X",
+        back: "Y",
+    };
+
     const TYPING: Self = Self {
         up: "",
         down: "",
@@ -824,6 +965,142 @@ where
             Self::Login(rows) => rows.next(),
             Self::Text(rows) => rows.next(),
         }
+    }
+}
+
+impl Key {
+    /// The key's place in [`PIN_SYMBOLS`]: up, down, select, back.
+    const fn position(self) -> usize {
+        match self {
+            Self::Up => 0,
+            Self::Down => 1,
+            Self::Select => 2,
+            Self::Back => 3,
+        }
+    }
+}
+
+impl Pin {
+    /// The letters pressed.
+    pub const fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for Pin {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+/// Never shows the PIN.
+impl core::fmt::Debug for Pin {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter.write_str("Pin(..)")
+    }
+}
+
+impl PinPad {
+    const EMPTY: Self = Self {
+        presses: [0; PIN_LENGTH],
+        count: 0,
+    };
+
+    /// Adds a press; the whole PIN once it is complete, leaving the pad empty.
+    fn press(&mut self, symbol: u8) -> Option<Pin> {
+        let slot = self.presses.get_mut(self.count)?;
+        *slot = symbol;
+        self.count = self.count.saturating_add(1);
+        if self.count < PIN_LENGTH {
+            return None;
+        }
+        let pin = Pin(self.presses);
+        self.clear();
+        Some(pin)
+    }
+
+    fn clear(&mut self) {
+        self.presses.zeroize();
+        self.count = 0;
+    }
+}
+
+/// Shows only how many presses there are.
+impl core::fmt::Debug for PinPad {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("PinPad")
+            .field("count", &self.count)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for PinPad {
+    fn drop(&mut self) {
+        self.presses.zeroize();
+    }
+}
+
+/// Before there is a vault: where to make one.
+fn setup_screen() -> Screen<'static> {
+    let mut rows = FixedVec::new();
+    for row in [
+        Row::label("no vault yet"),
+        Row::plain("make one on the console:"),
+        Row::plain("type setup"),
+    ] {
+        let _ = rows.try_push(row);
+    }
+    Screen {
+        title: "pass_man",
+        rows,
+        hints: Hints::NONE,
+    }
+}
+
+/// The lock screen: how much of the PIN is pressed, and `note`.
+fn lock_screen(note: LockNote, presses: usize) -> Screen<'static> {
+    let mut rows = FixedVec::new();
+    let progress = PIN_PROGRESS.get(presses).copied().unwrap_or_default();
+    let fixed = [
+        Row::label("locked"),
+        Row::plain("PIN:"),
+        Row::plain(progress),
+        Row::plain(""),
+    ];
+    for row in fixed {
+        let _ = rows.try_push(row);
+    }
+    for &line in lock_note_lines(note) {
+        let _ = rows.try_push(Row::label(line));
+    }
+    let hints = match note {
+        LockNote::Ready | LockNote::WrongPin { .. } => Hints::PIN,
+        LockNote::PinOff | LockNote::Checking => Hints::NONE,
+    };
+    Screen {
+        title: "pass_man",
+        rows,
+        hints,
+    }
+}
+
+/// What the lock screen says under the PIN.
+fn lock_note_lines(note: LockNote) -> &'static [&'static str] {
+    match note {
+        LockNote::Ready => &[],
+        LockNote::WrongPin { tries_left } => {
+            let line = TRIES_LEFT
+                .get(usize::from(tries_left))
+                .unwrap_or(&"wrong PIN");
+            core::slice::from_ref(line)
+        }
+        LockNote::PinOff => &[
+            "PIN turned off:",
+            "unlock on the console",
+            "with the passphrase",
+        ],
+        LockNote::Checking => &["checking..."],
     }
 }
 
@@ -1093,6 +1370,7 @@ mod tests {
 
     use super::*;
     use crate::entry_store::{MAX_PASSWORD_BYTES, MAX_USERNAME_BYTES};
+    use crate::vault::MAX_PIN_FAILURES;
     use core::convert::Infallible;
     use embedded_graphics::Pixel;
     use embedded_graphics::prelude::{OriginDimensions, Size};
@@ -1164,6 +1442,63 @@ mod tests {
             .map(|&key| menu.press(key, store))
             .last()
             .unwrap()
+    }
+
+    #[test]
+    fn the_lock_screen_takes_a_pin_and_hands_it_over_whole() {
+        let store = examples();
+        let mut menu = QuickMenu::new();
+        assert_eq!(menu.set_gate(Gate::Locked(LockNote::Ready)), Redraw::Needed);
+        assert_eq!(menu.screen(&store).hints, Hints::PIN);
+        let keys = [
+            Key::Up,
+            Key::Down,
+            Key::Select,
+            Key::Back,
+            Key::Up,
+            Key::Up,
+            Key::Up,
+        ];
+        for key in keys {
+            assert_eq!(menu.press(key, &store), Response::Redraw);
+        }
+        assert_eq!(row_texts(&menu.screen(&store))[2], "* * * * * * * _");
+        let Response::Pin(pin) = menu.press(Key::Back, &store) else {
+            panic!("the eighth press hands the PIN over");
+        };
+        assert_eq!(pin.as_bytes(), b"ABXYAAAY");
+        assert_eq!(std::format!("{pin:?}"), "Pin(..)");
+        assert_eq!(row_texts(&menu.screen(&store))[2], "_ _ _ _ _ _ _ _");
+        assert!(menu.pin_pad.presses.iter().all(|&press| press == 0));
+    }
+
+    #[test]
+    fn the_lock_screen_shows_no_entries_and_says_what_happened() {
+        let store = examples();
+        let mut menu = QuickMenu::new();
+        menu.set_gate(Gate::Locked(LockNote::WrongPin { tries_left: 3 }));
+        let rows = row_texts(&menu.screen(&store));
+        assert!(rows.contains(&String::from("wrong PIN: 3 tries left")));
+        assert!(!rows.iter().any(|row| row.contains("Example")));
+        menu.set_gate(Gate::Locked(LockNote::PinOff));
+        assert_eq!(menu.press(Key::Up, &store), Response::Unchanged);
+        assert_eq!(menu.screen(&store).hints, Hints::NONE);
+        menu.set_gate(Gate::NeedsSetup);
+        assert!(row_texts(&menu.screen(&store)).contains(&String::from("type setup")));
+        assert_eq!(TRIES_LEFT.len(), usize::from(MAX_PIN_FAILURES));
+    }
+
+    #[test]
+    fn opening_starts_at_home_and_forgets_half_a_pin() {
+        let store = examples();
+        let mut menu = QuickMenu::new();
+        press_all(&mut menu, &store, &[Key::Select, Key::Down]);
+        menu.set_gate(Gate::Locked(LockNote::Ready));
+        menu.press(Key::Up, &store);
+        menu.set_gate(Gate::Open);
+        assert_eq!(menu.view, View::Home);
+        assert_eq!(menu.pin_pad.count, 0);
+        assert_eq!(menu.set_gate(Gate::Open), Redraw::NotNeeded);
     }
 
     #[test]

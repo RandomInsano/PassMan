@@ -2,8 +2,9 @@
 //!
 //! The Pirate Audio's screen shows the quick menu, worked with the hat's four buttons; a username,
 //! tab, password or text item sent from there is typed out over USB as a keyboard, one report per
-//! pass of the main loop. Until
-//! there is a vault on the SD card, the entries are the core's made-up examples.
+//! pass of the main loop. The entries come from the encrypted vault on the SD card
+//! ([`pass_man_pi_zero::vault_session`]): the screen asks for the PIN, the console's `unlock` for
+//! the recovery passphrase, and a card without a vault waits for the console's `setup`.
 //!
 //! The console is UART0; on hardware the USB link runs beside it. `reboot` on either restarts the
 //! board into the loader, which is how `tools/deploy.sh` installs a new build. During bring-up the
@@ -15,21 +16,25 @@ use core::cell::RefCell;
 
 use critical_section::Mutex;
 use pass_man_core::bring_up::{RebootSchedule, WatchdogAction};
+use pass_man_core::entry_store::EntryId;
 use pass_man_core::entry_store::EntryStore;
 use pass_man_core::fixed_vec::FixedVec;
 use pass_man_core::keyboard::{Report, Typing, Untypeable};
 use pass_man_core::platform::Clock;
-use pass_man_core::quick_menu::{Key, QuickMenu, Redraw, Response, TypeRequest, TypingEnd};
-use pass_man_core::shell::{Action, Shell, Terminal};
+use pass_man_core::quick_menu::{
+    Gate, Key, LockNote, Pin, QuickMenu, Redraw, Response, TypeRequest, TypingEnd,
+};
+use pass_man_core::shell::{Access, Action, Shell, Terminal};
+use pass_man_core::vault;
 use pass_man_pi_zero::console::{Console, KeySend, UartConsole};
 use pass_man_pi_zero::log;
 use pass_man_pi_zero::pirate_audio::{self, Display, PirateAudio};
 #[cfg(not(feature = "qemu"))]
 use pass_man_pi_zero::status_light::Blink;
 use pass_man_pi_zero::status_light::StatusLights;
-use pass_man_pi_zero::storage::Card;
 use pass_man_pi_zero::timer::SystemTimer;
 use pass_man_pi_zero::uart::Uart;
+use pass_man_pi_zero::vault_session::{PinOutcome, SessionError, State, VaultSession};
 use pass_man_pi_zero::watchdog::Watchdog;
 use pass_man_pi_zero::{HANG_TIMEOUT_MICROS, log_line};
 
@@ -63,6 +68,14 @@ struct Board<'display> {
     display: Option<Display<'display>>,
     /// What is being typed, if anything.
     typist: Option<Typist>,
+    vault: VaultSession,
+}
+
+/// Whether the console asked for a reboot this pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RebootAsked {
+    No,
+    Yes,
 }
 
 /// Typing part of an entry, read from the entries afresh for every report.
@@ -88,8 +101,7 @@ extern "C" fn boot_main() -> ! {
     let mut lights = StatusLights::init();
     let hat = PirateAudio::init(&mut timer);
     let uart = UartConsole::new(Uart::init(&mut timer));
-    add_example_entries();
-    probe_card(timer);
+    let vault = VaultSession::start(timer, || watchdog.feed(HANG_TIMEOUT_MICROS));
     let mut display_buffer = [0_u8; DISPLAY_BUFFER_BYTES];
     let display = start_display(&mut display_buffer, &mut timer, &mut lights);
     let mut board = Board {
@@ -101,8 +113,9 @@ extern "C" fn boot_main() -> ! {
         menu: QuickMenu::new(),
         display,
         typist: None,
+        vault,
     };
-    board.draw_menu();
+    board.show_vault_state();
     start_shell();
     start_consoles(&mut board, uart)
 }
@@ -113,22 +126,6 @@ fn start_shell() {
             shell.start(&mut LogTerminal);
         }
     });
-}
-
-/// Logs what is on the SD card.
-fn probe_card(timer: SystemTimer) {
-    let summary = Card::open(timer).and_then(|card| card.log_summary());
-    if let Err(error) = summary {
-        log_line!("sd: not usable: {error:?}");
-    }
-}
-
-fn add_example_entries() {
-    match with_entries(Entries::add_examples) {
-        Some(Ok(())) => log_line!("entries: loaded the examples"),
-        Some(Err(error)) => log_line!("entries: examples refused: {error:?}"),
-        None => log_line!("entries: store busy"),
-    }
 }
 
 /// Starts the display and lights it; `None` (logged) if it doesn't answer.
@@ -165,6 +162,17 @@ fn type_into_shell(byte: u8) -> Action {
             (Ok(mut shell), Ok(mut entries)) => shell.input(byte, &mut entries, &mut LogTerminal),
             (Err(_), _) | (_, Err(_)) => Action::Nothing,
         }
+    })
+}
+
+/// Runs `action` on the shell and the entries; `None` if either is already borrowed.
+fn with_shell_and_entries<Output>(
+    action: impl FnOnce(&mut Shell, &mut Entries) -> Output,
+) -> Option<Output> {
+    critical_section::with(|section| {
+        let mut shell = SHELL.borrow(section).try_borrow_mut().ok()?;
+        let mut entries = ENTRIES.borrow(section).try_borrow_mut().ok()?;
+        Some(action(&mut shell, &mut entries))
     })
 }
 
@@ -220,8 +228,142 @@ impl Board<'_> {
                     typist.stop();
                 }
             }
+            Some(Response::Pin(pin)) => self.try_pin(&pin),
             Some(Response::Unchanged) | None => {}
         }
+    }
+
+    /// Shows on the screen and the console what the vault allows now.
+    fn show_vault_state(&mut self) {
+        let (gate, access) = match self.vault.state() {
+            State::NoCard => (Gate::Open, Access::Unsaved),
+            State::NoVault => (Gate::NeedsSetup, Access::NoVault),
+            State::Locked if self.vault.pin_enabled() => {
+                (Gate::Locked(LockNote::Ready), Access::Locked)
+            }
+            State::Locked => (Gate::Locked(LockNote::PinOff), Access::Locked),
+            State::Open => (Gate::Open, Access::Open),
+        };
+        with_shell_and_entries(|shell, _| shell.set_access(access));
+        self.set_gate(gate);
+    }
+
+    fn set_gate(&mut self, gate: Gate) {
+        if self.menu.set_gate(gate) == Redraw::Needed {
+            self.draw_menu();
+        }
+    }
+
+    /// A whole PIN was pressed: tries it, showing "checking" while Argon2id runs.
+    fn try_pin(&mut self, pin: &Pin) {
+        self.set_gate(Gate::Locked(LockNote::Checking));
+        let (vault, watchdog) = (&mut self.vault, &mut self.watchdog);
+        let outcome =
+            with_entries(|entries| vault.unlock_with_pin(pin.as_bytes(), entries, watchdog));
+        let note = match outcome {
+            Some(PinOutcome::Opened(count)) => {
+                log_line!("vault: opened with the PIN; {count} entries");
+                return self.show_vault_state();
+            }
+            Some(PinOutcome::Wrong { tries_left }) => LockNote::WrongPin { tries_left },
+            Some(PinOutcome::Off) => LockNote::PinOff,
+            Some(PinOutcome::Failed(error)) => {
+                log_line!("vault: PIN not checked: {error:?}");
+                LockNote::Ready
+            }
+            None => LockNote::Ready,
+        };
+        self.set_gate(Gate::Locked(note));
+    }
+
+    /// Acts on what the console asked for (all but a reboot, which waits for the consoles).
+    fn act(&mut self, action: Action) {
+        match action {
+            Action::Saved(id) => self.entry_saved(id),
+            Action::Removed(id) => self.entry_removed(id),
+            Action::Setup => self.setup(),
+            Action::Unlock => self.unlock_with_passphrase(),
+            Action::NewPin => self.new_pin(),
+            Action::Lock => {
+                let vault = &mut self.vault;
+                with_shell_and_entries(|shell, entries| {
+                    vault.lock(entries);
+                    shell.board_done("locked", &mut LogTerminal);
+                });
+                self.show_vault_state();
+            }
+            Action::Reboot | Action::Nothing => {}
+        }
+    }
+
+    fn entry_saved(&mut self, id: EntryId) {
+        if self.vault.state() == State::Open
+            && let Some(Err(error)) = with_entries(|entries| self.vault.save(id, entries))
+        {
+            log_line!("vault: the change was NOT written to the SD card: {error:?}");
+        }
+        self.entries_changed();
+    }
+
+    fn entry_removed(&mut self, id: EntryId) {
+        if self.vault.state() == State::Open
+            && let Err(error) = self.vault.forget(id)
+        {
+            log_line!("vault: the deletion was NOT written to the SD card: {error:?}");
+        }
+        self.entries_changed();
+    }
+
+    fn setup(&mut self) {
+        let (vault, watchdog) = (&mut self.vault, &mut self.watchdog);
+        with_shell_and_entries(|shell, entries| {
+            let secrets = shell.secrets();
+            let made = vault.setup(secrets.passphrase, secrets.pin, entries, watchdog);
+            let message = match made {
+                Ok(()) => "the vault is made and open",
+                Err(error) => {
+                    log_line!("vault: not made: {error:?}");
+                    "the vault was not made (see the log)"
+                }
+            };
+            shell.board_done(message, &mut LogTerminal);
+        });
+        self.show_vault_state();
+    }
+
+    fn unlock_with_passphrase(&mut self) {
+        let (vault, watchdog) = (&mut self.vault, &mut self.watchdog);
+        with_shell_and_entries(|shell, entries| {
+            let passphrase = shell.secrets().passphrase;
+            let message = match vault.unlock_with_passphrase(passphrase, entries, watchdog) {
+                Ok(count) => {
+                    log_line!("vault: opened with the passphrase; {count} entries");
+                    "unlocked"
+                }
+                Err(SessionError::Vault(vault::Error::WrongSecret)) => "wrong passphrase",
+                Err(error) => {
+                    log_line!("vault: not opened: {error:?}");
+                    "not unlocked (see the log)"
+                }
+            };
+            shell.board_done(message, &mut LogTerminal);
+        });
+        self.show_vault_state();
+    }
+
+    fn new_pin(&mut self) {
+        let (vault, watchdog) = (&mut self.vault, &mut self.watchdog);
+        with_shell_and_entries(|shell, _| {
+            let message = match vault.set_pin(shell.secrets().pin, watchdog) {
+                Ok(()) => "the new PIN is set",
+                Err(error) => {
+                    log_line!("vault: PIN not set: {error:?}");
+                    "the PIN was not set (see the log)"
+                }
+            };
+            shell.board_done(message, &mut LogTerminal);
+        });
+        self.show_vault_state();
     }
 
     /// Starts typing what `request` names, unless it holds a character a US keyboard can't type.
@@ -286,15 +428,16 @@ impl Board<'_> {
         if let Some(typist) = self.typist.as_mut() {
             typist.stop();
         }
-        self.menu = QuickMenu::new();
-        self.draw_menu();
+        if self.menu.go_home() == Redraw::Needed {
+            self.draw_menu();
+        }
     }
 
     fn draw_menu(&mut self) {
-        let Some(display) = self.display.as_mut() else {
+        let Self { display, menu, .. } = self;
+        let Some(display) = display.as_mut() else {
             return;
         };
-        let menu = self.menu;
         if let Some(Err(error)) = with_entries(|entries| menu.draw(entries, display)) {
             log_line!("display: drawing failed: {error:?}");
         }
@@ -341,16 +484,18 @@ fn run(board: &mut Board<'_>, consoles: &mut impl Console) -> ! {
         board.watchdog.feed(HANG_TIMEOUT_MICROS);
         board.service_hat();
         board.lights.poll(&board.timer);
-        let mut action = Action::Nothing;
-        consoles.poll(&mut |byte| match (type_into_shell(byte), action) {
-            (Action::Nothing, _) | (_, Action::Reboot) => {}
-            (later @ (Action::Reboot | Action::Saved(_) | Action::Removed(_)), _) => action = later,
+        let mut reboot_asked = RebootAsked::No;
+        consoles.poll(&mut |byte| {
+            let action = type_into_shell(byte);
+            if action == Action::Reboot {
+                reboot_asked = RebootAsked::Yes;
+            } else {
+                board.act(action);
+            }
         });
         board.service_typing(consoles);
-        match action {
-            Action::Reboot => reboot(board, consoles, "rebooting on request"),
-            Action::Saved(_) | Action::Removed(_) => board.entries_changed(),
-            Action::Nothing => {}
+        if reboot_asked == RebootAsked::Yes {
+            reboot(board, consoles, "rebooting on request");
         }
     }
 }

@@ -20,7 +20,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::entry_store::{
     AddError, Entry, EntryId, MAX_ENCODED_BYTES, copy_pieces, decode, encode,
 };
-use crate::platform::Entropy;
+use crate::platform::{Entropy, NoEntropy};
 
 /// The vault's own record ids; entries start at `entry_store::FIRST_ENTRY_ID`.
 pub const HEADER_ID: u32 = 0;
@@ -30,6 +30,11 @@ pub const PIN_FAILURES_ID: u32 = 1;
 pub const MAX_PIN_FAILURES: u8 = 10;
 /// The shortest passphrase [`create`] and [`Header::with_new_passphrase`] accept.
 pub const MIN_PASSPHRASE_BYTES: usize = 12;
+/// Presses in a PIN.
+pub const PIN_LENGTH: usize = 8;
+/// What a PIN is made of: the letters printed beside the device's four keys, in the order of
+/// `quick_menu::Key` (up, down, select, back). On the console a PIN is typed as these letters.
+pub const PIN_SYMBOLS: [u8; 4] = *b"ABXY";
 
 const KEY_BYTES: usize = 32;
 const NONCE_BYTES: usize = 24;
@@ -110,6 +115,8 @@ pub enum Error {
     BufferTooSmall,
     /// The entry itself was refused (a field too long, say).
     Entry(AddError),
+    /// No randomness for a key, salt or nonce: nothing was made.
+    NoEntropy,
 }
 
 impl KdfCost {
@@ -135,7 +142,7 @@ pub fn create(
 ) -> Result<(Header, Key), Error> {
     check_passphrase(passphrase)?;
     let mut key = Key([0; KEY_BYTES]);
-    entropy.fill(&mut key.0);
+    entropy.fill(&mut key.0)?;
     let kdf = Kdf { cost, memory };
     let passphrase_slot = Slot::seal(&key, Secret::Passphrase, passphrase, kdf, entropy)?;
     let header = Header {
@@ -299,7 +306,7 @@ impl Slot {
         entropy: &mut impl Entropy,
     ) -> Result<Self, Error> {
         let mut salt = [0_u8; SALT_BYTES];
-        entropy.fill(&mut salt);
+        entropy.fill(&mut salt)?;
         let sealing_key = kdf.derive(secret, &salt)?;
         let mut wrapped = [0_u8; WRAPPED_BYTES];
         seal_into(&sealing_key, kind.context(), &key.0, entropy, &mut wrapped)?;
@@ -405,6 +412,12 @@ fn check_passphrase(passphrase: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
+impl From<NoEntropy> for Error {
+    fn from(_: NoEntropy) -> Self {
+        Self::NoEntropy
+    }
+}
+
 impl Kdf<'_> {
     /// The key Argon2id derives from `secret` and `salt`, zeroed when dropped. The memory is zeroed
     /// afterwards too: it holds values derived from the secret.
@@ -469,7 +482,7 @@ fn seal_in_place(
     let (body, tag) = rest
         .split_last_chunk_mut::<TAG_BYTES>()
         .ok_or(Error::BufferTooSmall)?;
-    entropy.fill(nonce);
+    entropy.fill(nonce)?;
     let cipher = XChaCha20Poly1305::new(key.into());
     let made = cipher
         .encrypt_inout_detached(&XNonce::from(*nonce), context, body.into())
@@ -542,12 +555,30 @@ mod tests {
     struct Counter(u8);
 
     impl Entropy for Counter {
-        fn fill(&mut self, buffer: &mut [u8]) {
+        fn fill(&mut self, buffer: &mut [u8]) -> Result<(), NoEntropy> {
             for byte in buffer {
                 self.0 = self.0.wrapping_add(1);
                 *byte = self.0;
             }
+            Ok(())
         }
+    }
+
+    struct Broken;
+
+    impl Entropy for Broken {
+        fn fill(&mut self, _buffer: &mut [u8]) -> Result<(), NoEntropy> {
+            Err(NoEntropy)
+        }
+    }
+
+    #[test]
+    fn without_randomness_nothing_is_made() {
+        let refused = create(b"long enough here", b"A", CHEAP, &mut Broken, &mut memory());
+        assert_eq!(refused.unwrap_err(), Error::NoEntropy);
+        let (_, key) = made();
+        let sealed = seal_entry(&key, EntryId(16), &EXAMPLES[0], &mut Broken, &mut [0; 128]);
+        assert_eq!(sealed, Err(Error::NoEntropy));
     }
 
     const CHEAP: KdfCost = KdfCost {

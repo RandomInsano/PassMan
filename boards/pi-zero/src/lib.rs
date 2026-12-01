@@ -20,11 +20,14 @@ pub mod interrupts;
 pub mod mailbox;
 pub mod mmio;
 pub mod pirate_audio;
+pub mod rng;
 pub mod spi;
 pub mod status_light;
 pub mod storage;
 pub mod timer;
 pub mod uart;
+pub mod vault_session;
+pub mod vault_store;
 pub mod watchdog;
 
 use core::panic::PanicInfo;

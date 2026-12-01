@@ -16,6 +16,7 @@ use crate::entry_store::{
     AddError, Content, Entry, EntryId, EntryStore, Kind, MAX_NAME_BYTES, MAX_PASSWORD_BYTES,
     MAX_TEXT_BYTES, MAX_USERNAME_BYTES,
 };
+use crate::vault::{MIN_PASSPHRASE_BYTES, PIN_LENGTH, PIN_SYMBOLS};
 
 /// Longest command line, in bytes.
 const COMMAND_BYTES: usize = 64;
@@ -34,6 +35,10 @@ commands (N is an entry's number from list):
   add text      a new text item
   edit N        change an entry
   delete N      remove an entry
+  lock          lock the vault
+  pin           set a new PIN for the device's buttons
+  setup         make the vault (once)
+  unlock        open the vault with the recovery passphrase
   reboot        restart the device
 keys: backspace erases a character, ctrl-U the line, ctrl-C abandons
 ";
@@ -56,11 +61,42 @@ pub enum Action {
     Saved(EntryId),
     /// The entry with this id was deleted: forget it. Indexes are out of date, as for `Saved`.
     Removed(EntryId),
+    /// Make the vault from [`Shell::secrets`], then call [`Shell::board_done`].
+    Setup,
+    /// Open the vault with the passphrase in [`Shell::secrets`], then call [`Shell::board_done`].
+    Unlock,
+    /// Seal the PIN in [`Shell::secrets`] as the new PIN, then call [`Shell::board_done`].
+    NewPin,
+    /// Lock the vault, then call [`Shell::board_done`] and [`Shell::set_access`].
+    Lock,
+}
+
+/// What the console may do, as the vault allows; the board sets it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// There is no vault yet: only `setup`.
+    NoVault,
+    /// The vault is locked: only `unlock`.
+    Locked,
+    /// The vault is open: everything.
+    Open,
+    /// There is nowhere to keep a vault (no SD card): everything, and nothing is kept.
+    Unsaved,
+}
+
+/// The secrets typed for the board, borrowed from the shell until [`Shell::board_done`].
+#[derive(Clone, Copy)]
+pub struct Secrets<'shell> {
+    /// The passphrase typed for `setup` or `unlock`.
+    pub passphrase: &'shell [u8],
+    /// The PIN typed for `setup` or `pin`, as button letters.
+    pub pin: &'shell [u8],
 }
 
 /// The console's state: what is being typed and what it is for.
 pub struct Shell {
     mode: Mode,
+    access: Access,
     command: Field<COMMAND_BYTES>,
     draft: Draft,
     filter: InputFilter,
@@ -76,6 +112,22 @@ enum Mode {
     Text,
     /// Waiting for y or n before deleting the entry at this index.
     ConfirmDelete(usize),
+    /// Typing a secret, not echoed.
+    Secret(SecretStep),
+    /// The board is acting on the secrets; typing is ignored until [`Shell::board_done`].
+    AwaitingBoard,
+}
+
+/// Which secret is being typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SecretStep {
+    SetupPassphrase,
+    ConfirmPassphrase,
+    SetupPin,
+    ConfirmSetupPin,
+    UnlockPassphrase,
+    NewPin,
+    ConfirmNewPin,
 }
 
 /// An entry being added or edited.
@@ -154,6 +206,17 @@ trait LineEdit {
     fn erase_character(&mut self, floor: usize) -> bool;
 }
 
+/// After a secret: the next to ask for, or `None` to hand them to the board; or what was wrong
+/// and which to ask for again.
+type StepResult = Result<Option<SecretStep>, (&'static str, SecretStep)>;
+
+/// Shown before `setup` asks for anything.
+const SETUP_INTRO: &str = "\
+The vault is opened two ways: a recovery passphrase, typed here, and a PIN pressed on the
+device's keys. Ten wrong PINs in a row turn the PIN off until the passphrase sets a new one.
+Keep the passphrase somewhere safe: without it and the PIN, nothing can open the vault.
+";
+
 /// Formatted output to a terminal.
 struct Out<'terminal, Output: Terminal>(&'terminal mut Output);
 
@@ -162,15 +225,36 @@ impl Shell {
     /// it is a constant for initialising a `static`, never built on the stack.
     pub const IDLE: Self = Self {
         mode: Mode::Command,
+        access: Access::Locked,
         command: Field::new(),
         draft: Draft::EMPTY,
         filter: InputFilter::Plain,
     };
 
-    /// Greets the user and shows the prompt.
+    /// Greets the user, says what the vault allows, and shows the prompt.
     pub fn start(&mut self, terminal: &mut impl Terminal) {
         terminal.write(b"\npass_man console; type help\n");
+        terminal.write(access_note(self.access).as_bytes());
         terminal.write(PROMPT.as_bytes());
+    }
+
+    /// Sets what the console may do.
+    pub fn set_access(&mut self, access: Access) {
+        self.access = access;
+    }
+
+    /// The secrets typed for [`Action::Setup`], [`Action::Unlock`] or [`Action::NewPin`].
+    pub fn secrets(&self) -> Secrets<'_> {
+        Secrets {
+            passphrase: self.draft.password.as_bytes(),
+            pin: self.draft.name.as_bytes(),
+        }
+    }
+
+    /// The board has acted on the secrets: zeroes them, shows `message`, and takes commands again.
+    pub fn board_done(&mut self, message: &str, terminal: &mut impl Terminal) {
+        let _ = writeln!(Out(terminal), "{message}");
+        self.back_to_commands(terminal);
     }
 
     /// Takes one typed byte.
@@ -180,7 +264,11 @@ impl Shell {
         entries: &mut EntryStore<BYTES>,
         terminal: &mut impl Terminal,
     ) -> Action {
-        match self.filter.classify(byte) {
+        let typed = self.filter.classify(byte);
+        if self.mode == Mode::AwaitingBoard {
+            return Action::Nothing;
+        }
+        match typed {
             Typed::Byte(byte) => self.type_byte(byte, terminal),
             Typed::Erase => {
                 self.erase(terminal);
@@ -230,7 +318,13 @@ impl Shell {
             echo: Echo::Shown,
         };
         match self.mode {
-            Mode::Command | Mode::ConfirmDelete(_) => shown(&mut self.command, COMMAND_BYTES),
+            Mode::Command | Mode::ConfirmDelete(_) | Mode::AwaitingBoard => {
+                shown(&mut self.command, COMMAND_BYTES)
+            }
+            Mode::Secret(step) => Editing {
+                echo: Echo::Hidden,
+                ..self.draft.secret_field(step)
+            },
             Mode::Name => shown(&mut self.draft.name, MAX_NAME_BYTES),
             Mode::Username => shown(&mut self.draft.body, MAX_USERNAME_BYTES),
             Mode::Password => Editing {
@@ -262,8 +356,57 @@ impl Shell {
             }
             Mode::Text => return self.text_line_entered(entries, terminal),
             Mode::ConfirmDelete(index) => return self.delete_answered(index, entries, terminal),
+            Mode::Secret(step) => return self.secret_entered(step, terminal),
+            Mode::AwaitingBoard => {}
         }
         Action::Nothing
+    }
+
+    /// A secret was typed: checks it, then asks for the next or hands them to the board.
+    fn secret_entered(&mut self, step: SecretStep, terminal: &mut impl Terminal) -> Action {
+        let (next, action) = match step {
+            SecretStep::SetupPassphrase => (self.draft.passphrase_checked(), Action::Nothing),
+            SecretStep::ConfirmPassphrase => (self.draft.passphrase_confirmed(), Action::Nothing),
+            SecretStep::SetupPin | SecretStep::NewPin => {
+                (self.draft.pin_checked(step), Action::Nothing)
+            }
+            SecretStep::ConfirmSetupPin => (self.draft.pin_confirmed(step), Action::Setup),
+            SecretStep::ConfirmNewPin => (self.draft.pin_confirmed(step), Action::NewPin),
+            SecretStep::UnlockPassphrase => (Ok(None), Action::Unlock),
+        };
+        match next {
+            Ok(Some(next)) => {
+                self.ask_secret(next, terminal);
+                Action::Nothing
+            }
+            Ok(None) => {
+                terminal.write(b"working...\n");
+                self.mode = Mode::AwaitingBoard;
+                action
+            }
+            Err((problem, again)) => {
+                let _ = writeln!(Out(terminal), "{problem}");
+                self.ask_secret(again, terminal);
+                Action::Nothing
+            }
+        }
+    }
+
+    fn ask_secret(&mut self, step: SecretStep, terminal: &mut impl Terminal) {
+        self.mode = Mode::Secret(step);
+        let prompt = match step {
+            SecretStep::SetupPassphrase => {
+                "recovery passphrase (12 characters or more; not shown): "
+            }
+            SecretStep::ConfirmPassphrase
+            | SecretStep::ConfirmSetupPin
+            | SecretStep::ConfirmNewPin => "again: ",
+            SecretStep::SetupPin | SecretStep::NewPin => {
+                "PIN: 8 of the letters A, B, X, Y, as the device's keys are marked (not shown): "
+            }
+            SecretStep::UnlockPassphrase => "passphrase (not shown): ",
+        };
+        terminal.write(prompt.as_bytes());
     }
 
     fn run_command<const BYTES: usize>(
@@ -282,7 +425,13 @@ impl Shell {
                 Action::Nothing
             }
             (Some("reboot"), None, _) => return Action::Reboot,
-            (Some(verb), argument, None) => self.run_verb(verb, argument, entries, terminal),
+            (Some(verb), argument, None) => match allowed(self.access, verb) {
+                Ok(()) => self.run_verb(verb, argument, entries, terminal),
+                Err(refusal) => {
+                    let _ = writeln!(Out(terminal), "{refusal}");
+                    Action::Nothing
+                }
+            },
             (Some(_), _, Some(_)) => unknown(terminal),
         };
         if self.mode == Mode::Command {
@@ -299,6 +448,16 @@ impl Shell {
         terminal: &mut impl Terminal,
     ) -> Action {
         match (verb, argument) {
+            ("setup", None) => {
+                terminal.write(SETUP_INTRO.as_bytes());
+                self.ask_secret(SecretStep::SetupPassphrase, terminal);
+            }
+            ("unlock", None) => self.ask_secret(SecretStep::UnlockPassphrase, terminal),
+            ("pin", None) => self.ask_secret(SecretStep::NewPin, terminal),
+            ("lock", None) => {
+                self.mode = Mode::AwaitingBoard;
+                return Action::Lock;
+            }
             ("list", None) => list(entries, terminal),
             ("add", Some("login")) => self.start_add(Kind::Login, entries, terminal),
             ("add", Some("text")) => self.start_add(Kind::Text, entries, terminal),
@@ -478,7 +637,9 @@ impl Shell {
                 "new text, ending with a line holding only '.' ('.' alone keeps the old text):\n",
             ),
             (Mode::Text, None) => out.write_str("text, ending with a line holding only '.':\n"),
-            (Mode::Command | Mode::ConfirmDelete(_), _) => out.write_str(PROMPT),
+            (Mode::Command | Mode::ConfirmDelete(_) | Mode::Secret(_) | Mode::AwaitingBoard, _) => {
+                out.write_str(PROMPT)
+            }
         };
     }
 
@@ -487,6 +648,13 @@ impl Shell {
         self.command.clear();
         self.mode = Mode::Command;
         terminal.write(PROMPT.as_bytes());
+    }
+}
+
+/// Never shows the secrets.
+impl fmt::Debug for Secrets<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Secrets(..)")
     }
 }
 
@@ -555,6 +723,90 @@ impl Draft {
         for &byte in current.as_bytes() {
             field.push(byte, usize::MAX);
         }
+    }
+
+    /// The field a secret is typed into, and its limit: the passphrase, the PIN, or (to confirm
+    /// either) `body`.
+    fn secret_field(&mut self, step: SecretStep) -> Editing<'_> {
+        let (field, limit): (&mut dyn LineEdit, usize) = match step {
+            SecretStep::SetupPassphrase | SecretStep::UnlockPassphrase => {
+                (&mut self.password, MAX_PASSWORD_BYTES)
+            }
+            SecretStep::ConfirmPassphrase => (&mut self.body, MAX_PASSWORD_BYTES),
+            SecretStep::SetupPin | SecretStep::NewPin => (&mut self.name, MAX_NAME_BYTES),
+            SecretStep::ConfirmSetupPin | SecretStep::ConfirmNewPin => {
+                (&mut self.body, MAX_NAME_BYTES)
+            }
+        };
+        Editing {
+            field,
+            limit,
+            floor: 0,
+            echo: Echo::Hidden,
+        }
+    }
+
+    fn passphrase_checked(&mut self) -> StepResult {
+        if self.password.length < MIN_PASSPHRASE_BYTES {
+            self.password.clear();
+            return Err(("that is too short", SecretStep::SetupPassphrase));
+        }
+        Ok(Some(SecretStep::ConfirmPassphrase))
+    }
+
+    fn passphrase_confirmed(&mut self) -> StepResult {
+        let same = self.body.as_bytes() == self.password.as_bytes();
+        self.body.clear();
+        if !same {
+            self.password.clear();
+            return Err((
+                "the two differ; again from the start",
+                SecretStep::SetupPassphrase,
+            ));
+        }
+        Ok(Some(SecretStep::SetupPin))
+    }
+
+    /// The PIN typed (upper-cased) must be [`PIN_LENGTH`] letters from [`PIN_SYMBOLS`].
+    fn pin_checked(&mut self, step: SecretStep) -> StepResult {
+        self.name.bytes.make_ascii_uppercase();
+        let pin = self.name.as_bytes();
+        let valid =
+            pin.len() == PIN_LENGTH && pin.iter().all(|letter| PIN_SYMBOLS.contains(letter));
+        if !valid {
+            self.name.clear();
+            return Err(("a PIN is exactly 8 of A, B, X and Y", step));
+        }
+        Ok(Some(match step {
+            SecretStep::NewPin => SecretStep::ConfirmNewPin,
+            SecretStep::SetupPassphrase
+            | SecretStep::ConfirmPassphrase
+            | SecretStep::SetupPin
+            | SecretStep::ConfirmSetupPin
+            | SecretStep::UnlockPassphrase
+            | SecretStep::ConfirmNewPin => SecretStep::ConfirmSetupPin,
+        }))
+    }
+
+    /// The PIN typed again must match; then the secrets go to the board.
+    fn pin_confirmed(&mut self, step: SecretStep) -> StepResult {
+        self.body.bytes.make_ascii_uppercase();
+        let same = self.body.as_bytes() == self.name.as_bytes();
+        self.body.clear();
+        if same {
+            return Ok(None);
+        }
+        self.name.clear();
+        let again = match step {
+            SecretStep::ConfirmNewPin => SecretStep::NewPin,
+            SecretStep::SetupPassphrase
+            | SecretStep::ConfirmPassphrase
+            | SecretStep::SetupPin
+            | SecretStep::ConfirmSetupPin
+            | SecretStep::UnlockPassphrase
+            | SecretStep::NewPin => SecretStep::SetupPin,
+        };
+        Err(("the two differ; again", again))
     }
 
     /// The entry as typed; `None` if a field is not valid UTF-8.
@@ -663,6 +915,30 @@ impl<Output: Terminal> Write for Out<'_, Output> {
 /// Whether `byte` continues a UTF-8 character rather than starting one.
 const fn is_continuation(byte: u8) -> bool {
     byte & 0b1100_0000 == 0b1000_0000
+}
+
+/// Whether `verb` may run under `access`; if not, why.
+const fn allowed(access: Access, verb: &str) -> Result<(), &'static str> {
+    match (access, verb.as_bytes()) {
+        (Access::NoVault, b"setup") | (Access::Locked, b"unlock") => Ok(()),
+        (Access::NoVault, _) => Err("there is no vault yet: setup makes one"),
+        (Access::Locked, _) => Err("locked: unlock, or enter the PIN on the device"),
+        (Access::Open, b"setup" | b"unlock") => Err("the vault is open already"),
+        (Access::Unsaved, b"setup" | b"unlock" | b"lock" | b"pin") => {
+            Err("there is no SD card to keep a vault on")
+        }
+        (Access::Open | Access::Unsaved, _) => Ok(()),
+    }
+}
+
+/// One line saying what the console can do now.
+const fn access_note(access: Access) -> &'static str {
+    match access {
+        Access::NoVault => "no vault yet: setup makes one\n",
+        Access::Locked => "locked: unlock, or enter the PIN on the device\n",
+        Access::Open => "",
+        Access::Unsaved => "no SD card: entries are not kept\n",
+    }
 }
 
 fn unknown(terminal: &mut impl Terminal) -> Action {
@@ -779,8 +1055,10 @@ mod tests {
         fn new() -> Self {
             let mut entries = Box::new(EntryStore::new());
             entries.add_examples().unwrap();
+            let mut shell = Box::new(Shell::IDLE);
+            shell.set_access(Access::Open);
             Self {
-                shell: Box::new(Shell::IDLE),
+                shell,
                 entries,
                 screen: Screen::default(),
                 actions: Vec::new(),
@@ -941,6 +1219,75 @@ mod tests {
         let mut session = Session::new();
         session.type_text("reboot\r");
         assert_eq!(session.actions, [Action::Reboot]);
+    }
+
+    #[test]
+    fn setup_asks_each_secret_twice_echoes_none_and_hands_them_over() {
+        let mut session = Session::new();
+        session.shell.set_access(Access::NoVault);
+        let shown = session.type_text("list\rsetup\rshort\r");
+        assert!(shown.contains("there is no vault yet: setup makes one"));
+        assert!(shown.contains("that is too short\nrecovery passphrase"));
+        let shown = session.type_text("a long passphrase\ra long passphrase\rabxyabxy\rABXYABXY\r");
+        assert!(!shown.contains("passphrase\n") && !shown.contains("abxy"));
+        assert!(shown.ends_with("working...\n"));
+        assert_eq!(session.actions, [Action::Setup]);
+        let secrets = session.shell.secrets();
+        assert_eq!(secrets.passphrase, b"a long passphrase");
+        assert_eq!(secrets.pin, b"ABXYABXY");
+        assert_eq!(session.type_text("ignored\r"), "");
+        session.shell.board_done("vault made", &mut session.screen);
+        assert!(
+            session
+                .shell
+                .draft
+                .password
+                .bytes
+                .iter()
+                .all(|&byte| byte == 0)
+        );
+    }
+
+    #[test]
+    fn a_mistyped_confirmation_starts_that_secret_again() {
+        let mut session = Session::new();
+        session.shell.set_access(Access::NoVault);
+        let shown = session.type_text("setup\rlong passphrase 1\rlong passphrase 2\r");
+        assert!(shown.ends_with("the two differ; again from the start\nrecovery passphrase (12 characters or more; not shown): "));
+        session.type_text("long passphrase 1\rlong passphrase 1\rABXYABXZ\r");
+        let shown = session.type_text("ABXYABXY\rAAAAAAAA\r");
+        assert!(shown.ends_with("the two differ; again\nPIN: 8 of the letters A, B, X, Y, as the device's keys are marked (not shown): "));
+        assert!(session.actions.is_empty());
+    }
+
+    #[test]
+    fn locked_allows_only_unlock_and_hands_over_the_passphrase() {
+        let mut session = Session::new();
+        session.shell.set_access(Access::Locked);
+        assert!(session.type_text("show 1\r").contains("locked: unlock"));
+        session.type_text("unlock\rmy passphrase here\r");
+        assert_eq!(session.actions, [Action::Unlock]);
+        assert_eq!(session.shell.secrets().passphrase, b"my passphrase here");
+    }
+
+    #[test]
+    fn an_open_vault_can_lock_and_take_a_new_pin() {
+        let mut session = Session::new();
+        session.type_text("lock\r");
+        assert_eq!(session.type_text("ignored while the board locks\r"), "");
+        session.shell.board_done("locked", &mut session.screen);
+        session.type_text("pin\rxyxyxyxy\rxyxyxyxy\r");
+        assert_eq!(session.actions, [Action::Lock, Action::NewPin]);
+        assert_eq!(session.shell.secrets().pin, b"XYXYXYXY");
+        assert!(session.type_text("").is_empty());
+    }
+
+    #[test]
+    fn without_a_card_everything_but_the_vault_works() {
+        let mut session = Session::new();
+        session.shell.set_access(Access::Unsaved);
+        assert!(session.type_text("lock\r").contains("no SD card"));
+        assert!(session.type_text("list\r").contains("Example"));
     }
 
     #[test]

@@ -12,8 +12,15 @@ pub trait Clock {
 /// A source of cryptographically secure random bytes (the chip's hardware RNG).
 pub trait Entropy {
     /// Fills `buffer` completely with random bytes.
-    fn fill(&mut self, buffer: &mut [u8]);
+    ///
+    /// # Errors
+    /// [`NoEntropy`] if the source gave out; `buffer` must not be used then.
+    fn fill(&mut self, buffer: &mut [u8]) -> Result<(), NoEntropy>;
 }
+
+/// The randomness source stopped delivering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoEntropy;
 
 #[cfg(test)]
 mod tests {

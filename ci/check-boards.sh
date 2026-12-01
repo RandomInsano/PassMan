@@ -23,7 +23,11 @@ qemu-system-arm -M raspi0 -display none -serial stdio -monitor none -no-reboot \
   -kernel "$release/loader" -device "loader,file=$release/app" \
   -drive "if=sd,format=raw,file=$card" >"$log" 2>&1 &
 qemu=$!
-perl -e 'sleep 3'
+# Wait for the console's greeting (the first start makes the vault file first), at most 30 s.
+for _ in $(seq 150); do
+  grep -q 'pass_man console' "$log" && break
+  perl -e 'select(undef, undef, undef, 0.2)'
+done
 kill "$qemu" 2>/dev/null || true
 wait "$qemu" 2>/dev/null || true
 # The QEMU loader saves the start of the app it was given to the card, as it would one received
@@ -49,6 +53,12 @@ for expected in 'loader: starting the app' 'pass_man .* on Raspberry Pi Zero' 's
   fi
 done
 rm -f "$log"
+
+# Make a vault on a fresh card, reboot, and open it again (ci/qemu-vault-test.py).
+card=$(mktemp)
+tools/make-test-card.sh "$card"
+python3 -I ci/qemu-vault-test.py "$release" "$card"
+rm -f "$card"
 
 # Leave hardware builds (watchdog armed, USB on) as the last ones, so deploy never sends QEMU's.
 (cd boards/pi-zero && cargo build --locked --release)

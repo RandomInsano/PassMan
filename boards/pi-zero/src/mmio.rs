@@ -107,6 +107,16 @@ pub mod emmc {
     pub const INTERRUPT_ENABLE: Register = Register::at(0x30_0038);
 }
 
+/// The hardware random number generator. Not in the datasheet; layout and start-up from the Linux
+/// `bcm2835-rng` driver.
+pub mod rng {
+    use super::Register;
+
+    pub const CONTROL: Register = Register::at(0x10_4000);
+    pub const STATUS: Register = Register::at(0x10_4004);
+    pub const DATA: Register = Register::at(0x10_4008);
+}
+
 /// The free-running 1 MHz system timer (datasheet section 12).
 pub mod system_timer {
     use super::Register;

@@ -132,6 +132,12 @@ mechanically, add it to `clippy.toml`, the `core/src/lib.rs` lints or `ci/check-
   `APP.IMG` on the card (`storage::Card::replace_file`), so deploys survive a power cycle, but only once that
   loader is on the card; older loaders leave deploys in RAM. The QEMU loader saves the first 64 KiB of the app it
   was given, so `ci/check-boards.sh` can check the write path.
+- The vault (`vault_session.rs`) runs Argon2id (`KdfCost::DEVICE`, 8 MiB, 3 passes) with the data cache off,
+  at an unmeasured speed: the watchdog is stretched to 16 s around each run and the time is logged
+  (`vault: ... took N ms`). Measure it on hardware before raising the cost; setup runs it twice. The two-minute
+  bring-up reboot locks the vault every time.
+- `ci/qemu-vault-test.py` drives QEMU's console (setup, add, reboot, unlock, reveal) on a fresh card image;
+  QEMU's buttons all read pressed, so the PIN path is only tested on the host and on hardware.
 - The owner allowed writes to the SD card in the Pi on 2026-12-01 (the vault lives in a file on its FAT boot
   partition). Ask before touching any other card.
 - Each board pins `target-dir = "target"` in its own `.cargo/config.toml`. Clippy finds the root `clippy.toml`

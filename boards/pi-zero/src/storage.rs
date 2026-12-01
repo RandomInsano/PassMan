@@ -5,7 +5,9 @@
 
 use core::ops::ControlFlow;
 
-use embedded_sdmmc::{Mode, RawFile, RawVolume, TimeSource, Timestamp, VolumeIdx, VolumeManager};
+use embedded_sdmmc::{
+    Mode, RawDirectory, RawFile, RawVolume, TimeSource, Timestamp, VolumeIdx, VolumeManager,
+};
 
 use crate::emmc::{SdCard, SdError};
 use crate::timer::SystemTimer;
@@ -24,6 +26,18 @@ pub enum StorageError {
     Card(SdError),
     /// The card's files can't be read or written.
     Files(embedded_sdmmc::Error<SdError>),
+    /// A read or write would go past the end of the file.
+    PastEnd,
+}
+
+/// A file in the card's top directory, open for reading and writing anywhere in it. Close it with
+/// [`CardFile::close`]; dropping it leaves the card's handles in use.
+#[derive(Debug)]
+pub struct CardFile<'card> {
+    card: &'card Card,
+    directory: RawDirectory,
+    file: RawFile,
+    length: u32,
 }
 
 /// The card's files, and its boot partition open.
@@ -63,6 +77,29 @@ impl Card {
             None => log_line!("sd: card ready; unlabelled volume, {count} entries at the top"),
         }
         Ok(())
+    }
+
+    /// Opens the existing file `name` in the top directory.
+    ///
+    /// # Errors
+    /// [`StorageError::Files`] with `embedded_sdmmc::Error::NotFound` if there is none.
+    pub fn open_file(&self, name: &str) -> Result<CardFile<'_>, StorageError> {
+        let directory = self.files.open_root_dir(self.boot)?;
+        match self
+            .files
+            .open_file_in_dir(directory, name, Mode::ReadWriteAppend)
+        {
+            Ok(file) => Ok(CardFile {
+                card: self,
+                directory,
+                file,
+                length: self.files.file_length(file)?,
+            }),
+            Err(error) => {
+                let _ = self.files.close_dir(directory);
+                Err(error.into())
+            }
+        }
     }
 
     /// Makes `name` in the top directory a file of `length` bytes, which `supply` provides a block
@@ -108,6 +145,64 @@ impl Card {
             self.files.write(file, chunk)?;
             offset = offset.saturating_add(size);
         }
+        Ok(())
+    }
+}
+
+impl CardFile<'_> {
+    /// The file's length in bytes.
+    pub const fn length(&self) -> u32 {
+        self.length
+    }
+
+    /// Reads `bytes.len()` bytes from `offset`.
+    ///
+    /// # Errors
+    /// [`StorageError::PastEnd`] if that runs past the end; otherwise the card's error.
+    pub fn read_at(&self, offset: u32, bytes: &mut [u8]) -> Result<(), StorageError> {
+        self.seek(offset, bytes.len())?;
+        let mut done = 0_usize;
+        while let Some(rest) = bytes.get_mut(done..).filter(|rest| !rest.is_empty()) {
+            let read = self.card.files.read(self.file, rest)?;
+            if read == 0 {
+                return Err(StorageError::PastEnd);
+            }
+            done = done.saturating_add(read);
+        }
+        Ok(())
+    }
+
+    /// Overwrites `bytes.len()` bytes from `offset`; the file never grows.
+    ///
+    /// # Errors
+    /// [`StorageError::PastEnd`] if that runs past the end; otherwise the card's error.
+    pub fn write_at(&self, offset: u32, bytes: &[u8]) -> Result<(), StorageError> {
+        self.seek(offset, bytes.len())?;
+        self.card.files.write(self.file, bytes)?;
+        Ok(())
+    }
+
+    /// Closes the file and its directory, saving the file's directory entry.
+    ///
+    /// # Errors
+    /// The card's error; both are closed anyway.
+    pub fn close(self) -> Result<(), StorageError> {
+        let file = self.card.files.close_file(self.file);
+        let directory = self.card.files.close_dir(self.directory);
+        file?;
+        directory?;
+        Ok(())
+    }
+
+    fn seek(&self, offset: u32, length: usize) -> Result<(), StorageError> {
+        let end = u32::try_from(length)
+            .ok()
+            .and_then(|length| offset.checked_add(length))
+            .ok_or(StorageError::PastEnd)?;
+        if end > self.length {
+            return Err(StorageError::PastEnd);
+        }
+        self.card.files.file_seek_from_start(self.file, offset)?;
         Ok(())
     }
 }
