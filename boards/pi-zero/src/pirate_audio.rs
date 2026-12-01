@@ -139,8 +139,9 @@ impl PirateAudio {
 /// ST7789 set-up (a software reset, as the hat wires no reset line; about 300 ms of waits).
 /// `buffer` holds pixels between SPI writes; 512 bytes is plenty.
 ///
-/// The panel is 240×240 in the ST7789's 240×320 memory, colours inverted, turned 90° so the
-/// buttons sit left and right of the text, as in Pimoroni's own examples.
+/// The panel is 240×240 in the ST7789's 240×320 memory, colours inverted, in the controller's own
+/// orientation: on hardware (2026-12-01) that puts the buttons left and right of upright text.
+/// `Rotation::Deg90` showed it turned a quarter clockwise.
 ///
 /// # Errors
 /// [`DisplayStartError`] if SPI stalls (no peripheral, as in QEMU) or the configuration is refused.
@@ -158,6 +159,6 @@ pub fn start_display<'buffer>(
     Builder::new(ST7789, interface)
         .display_size(DISPLAY_PIXELS, DISPLAY_PIXELS)
         .invert_colors(ColorInversion::Inverted)
-        .orientation(Orientation::new().rotate(Rotation::Deg90))
+        .orientation(Orientation::new().rotate(Rotation::Deg0))
         .init(timer)
 }
