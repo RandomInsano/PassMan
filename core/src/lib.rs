@@ -71,6 +71,7 @@ pub mod debounce;
 pub mod entry_store;
 pub mod fixed_vec;
 pub mod image_transfer;
+pub mod keyboard;
 pub mod log_buffer;
 pub mod platform;
 pub mod quick_menu;

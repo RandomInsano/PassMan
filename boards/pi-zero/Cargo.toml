@@ -31,6 +31,7 @@ usb-device = "0.3.2"
 usbd-serial = "0.2.2"
 mipidsi = { version = "0.10", default-features = false }
 embedded-hal-bus = { version = "0.3", default-features = false }
+usbd-hid = "0.10"
 
 [features]
 # Build for QEMU's raspi0 model: the console is UART0 (QEMU has no USB device controller), and the

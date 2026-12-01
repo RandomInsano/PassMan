@@ -109,9 +109,10 @@ mechanically, add it to `clippy.toml`, the `core/src/lib.rs` lints or `ci/check-
   core reports 2.80a, 4080 FIFO words, an 8-bit-only UTMI+ PHY. With the hat back on (2026-12-01, 01:09) USB
   enumerated and `deploy.sh` worked too, so the hat was not the cause; the early failures (and the boot ROM's
   babble) were most likely the cable or how it was seated. Check the cable first when USB stops answering.
-- `UsbConsole::new` carries an `#[expect(clippy::large_stack_frames)]`: clippy estimates ~10 KB from usb-device's
-  by-value builder chain, but the optimised frame (inlined into `start_console`) measured 1,792 bytes with
-  `llvm-objdump` (look for `sub sp, sp, #N`). Re-measure if the console grows; the stack is 32 KiB below 0x8000.
+- `UsbLink::new` and `build_device` (`console.rs`) carry `#[expect(clippy::large_stack_frames)]`: clippy
+  estimates ~9-10 KB from usb-device's by-value builder chain, but the optimised frame (all inlined into the app's
+  `start_consoles`) measured 2,400 bytes on 2026-12-01 with `llvm-objdump` (look for `sub sp, sp, #N`).
+  Re-measure if the console grows; the stack is 32 KiB below 0x8000.
 - The DWC2 driver (`dwc2.rs`) follows Linux `drivers/usb/dwc2` for register order and the `synopsys-usb-otg` crate
   for slave-mode FIFO handling. Unverified on hardware: forced full speed over the UTMI PHY, the FIFO plan, and
   that VBUS/B-session-valid needs no override on the Pi Zero (Linux sets none for `brcm,bcm2835-usb`). The VID/PID

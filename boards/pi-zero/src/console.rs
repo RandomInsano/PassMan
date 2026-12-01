@@ -5,12 +5,26 @@
 //! worth at a time, so a long log never stalls the main loop, and [`Console::flush`] sends the rest
 //! before a reset. On hardware the USB link (a CDC-ACM serial port on the OTG connector) runs beside
 //! it with its own copy of the log ([`crate::log::Sink`]): it shows the log while a terminal has the
-//! port open, takes the same commands, and logs its state changes.
+//! port open, takes the same commands, and logs its state changes. The same USB device is also a
+//! keyboard, which types text items out ([`Console::send_key_report`]).
 
 use pass_man_core::command_line::Command;
+use pass_man_core::keyboard::Report;
 
 /// Longest command line, in bytes.
 const COMMAND_LINE_BYTES: usize = 32;
+
+/// What became of a keyboard report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeySend {
+    /// The host will read it.
+    Sent,
+    /// The last report hasn't been read yet (or the host hasn't configured the keyboard); try again
+    /// on a later pass.
+    Busy,
+    /// No console here is a keyboard.
+    NoKeyboard,
+}
 
 /// A console to service each pass of the main loop.
 pub trait Console {
@@ -20,6 +34,11 @@ pub trait Console {
 
     /// Sends everything waiting, blocking until done; for just before a reset.
     fn flush(&mut self);
+
+    /// Queues one keyboard report for the host, if this console is also a keyboard.
+    fn send_key_report(&mut self, _report: &Report) -> KeySend {
+        KeySend::NoKeyboard
+    }
 }
 
 /// Two consoles serviced together; a command from either counts.
@@ -33,6 +52,13 @@ impl<First: Console, Second: Console> Console for (First, Second) {
     fn flush(&mut self) {
         self.0.flush();
         self.1.flush();
+    }
+
+    fn send_key_report(&mut self, report: &Report) -> KeySend {
+        match self.0.send_key_report(report) {
+            KeySend::NoKeyboard => self.1.send_key_report(report),
+            sent_or_busy @ (KeySend::Sent | KeySend::Busy) => sent_or_busy,
+        }
     }
 }
 
@@ -155,11 +181,16 @@ mod usb {
     use usb_device::device::{
         StringDescriptors, UsbDevice, UsbDeviceBuilder, UsbDeviceState, UsbVidPid,
     };
+    use usbd_hid::descriptor::{KeyboardReport, SerializedDescriptor};
+    use usbd_hid::hid_class::{
+        HIDClass, HidClassSettings, HidCountryCode, HidProtocol, HidSubClass, ProtocolModeConfig,
+    };
     use usbd_serial::SerialPort;
 
+    use pass_man_core::keyboard::Report;
     use pass_man_core::platform::Clock;
 
-    use super::{COMMAND_LINE_BYTES, Console};
+    use super::{COMMAND_LINE_BYTES, Console, KeySend};
     use crate::dwc2::Dwc2Bus;
     use crate::log::{self, Sink};
     use crate::timer::SystemTimer;
@@ -170,6 +201,18 @@ mod usb {
     /// pid.codes' test VID/PID, for private testing only; a release needs its own PID.
     const TEST_VID_PID: UsbVidPid = UsbVidPid(0x1209, 0x0001);
     const EP0_PACKET_BYTES: u8 = 64;
+    /// How often the host reads the keyboard, in ms. Each character is two reports (press, then
+    /// all keys up), so this types about 250 characters a second.
+    const KEYBOARD_POLL_MS: u8 = 2;
+
+    /// What the device is besides a serial port.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Shape {
+        /// Only the serial port: the loader.
+        SerialOnly,
+        /// The serial port and a keyboard: the app.
+        WithKeyboard,
+    }
 
     /// A USB device with one CDC-ACM serial port.
     pub struct UsbSerial<'bus> {
@@ -182,35 +225,68 @@ mod usb {
     /// Describes a serial-port device to the host; it connects when first polled. macOS names it
     /// `/dev/cu.usbmodem<serial>1`. `None` if `usb-device` rejects the description (only possible
     /// if the constants here are wrong).
-    #[expect(
-        clippy::large_stack_frames,
-        reason = "clippy counts each by-value step of usb-device's builder chain separately (~10 KB); \
-                  the optimised frame, inlined into the app's start_consoles, measured 1,792 bytes"
-    )]
     pub fn usb_serial<'bus>(
         allocator: &'bus UsbBusAllocator<Dwc2Bus>,
         product: &'static str,
         serial: &'static str,
     ) -> Option<UsbSerial<'bus>> {
         let port = SerialPort::new(allocator);
+        let device = build_device(allocator, product, serial, Shape::SerialOnly)?;
+        Some(UsbSerial { device, port })
+    }
+
+    /// The device description; every class must be allocated before this.
+    #[expect(
+        clippy::large_stack_frames,
+        reason = "clippy counts each by-value step of usb-device's builder chain separately (~10 KB); \
+                  the optimised frame, inlined into the app's start_consoles, measured 2,400 bytes"
+    )]
+    fn build_device<'bus>(
+        allocator: &'bus UsbBusAllocator<Dwc2Bus>,
+        product: &'static str,
+        serial: &'static str,
+        shape: Shape,
+    ) -> Option<UsbDevice<'bus, Dwc2Bus>> {
         let strings = StringDescriptors::default()
             .manufacturer("pass_man")
             .product(product)
             .serial_number(serial);
-        let device = UsbDeviceBuilder::new(allocator, TEST_VID_PID)
-            .device_class(usbd_serial::USB_CLASS_CDC)
+        let builder = UsbDeviceBuilder::new(allocator, TEST_VID_PID);
+        let builder = match shape {
+            Shape::SerialOnly => builder.device_class(usbd_serial::USB_CLASS_CDC),
+            Shape::WithKeyboard => builder.composite_with_iads(),
+        };
+        let device = builder
             .strings(&[strings])
             .ok()?
             .max_packet_size_0(EP0_PACKET_BYTES)
             .ok()?
             .build();
-        Some(UsbSerial { device, port })
+        Some(device)
+    }
+
+    /// A boot-protocol keyboard (8-byte reports, as [`pass_man_core::keyboard`] makes), with a US
+    /// layout, so hosts read it without a driver of their own.
+    fn keyboard(allocator: &UsbBusAllocator<Dwc2Bus>) -> HIDClass<'_, Dwc2Bus> {
+        let settings = HidClassSettings {
+            subclass: HidSubClass::Boot,
+            protocol: HidProtocol::Keyboard,
+            config: ProtocolModeConfig::ForceBoot,
+            locale: HidCountryCode::US,
+        };
+        HIDClass::new_ep_in_with_settings(
+            allocator,
+            KeyboardReport::desc(),
+            KEYBOARD_POLL_MS,
+            settings,
+        )
     }
 
     /// The app's USB serial port: shows the log while a terminal has it open, takes commands (typed
     /// text is echoed through the log, so the UART shows it too), and logs its state changes.
     pub struct UsbLink<'bus> {
         usb: UsbSerial<'bus>,
+        keyboard: HIDClass<'bus, Dwc2Bus>,
         reported_state: UsbDeviceState,
         line: CommandLine<COMMAND_LINE_BYTES>,
         /// Typed bytes read from the port but not yet fed to `line` (after a finished command).
@@ -223,15 +299,27 @@ mod usb {
         /// The app's serial number: macOS names the port `/dev/cu.usbmodemapp1`.
         pub const APP_SERIAL: &'static str = "app";
 
-        /// The app's serial port, as `serial`. `None` as for [`usb_serial`].
+        /// The app's serial port, as `serial`, and its keyboard: one composite device. The serial
+        /// port's interfaces come first, so macOS still names the port after `serial`. `None` as
+        /// for [`usb_serial`].
+        #[expect(
+            clippy::large_stack_frames,
+            reason = "clippy adds up every by-value move of the classes and builder (~9 KB); the \
+                      optimised frame of the app's start_consoles, where this is inlined, \
+                      measured 2,400 bytes"
+        )]
         pub fn new(
             allocator: &'bus UsbBusAllocator<Dwc2Bus>,
             serial: &'static str,
         ) -> Option<Self> {
-            let usb = usb_serial(allocator, "pass_man console", serial)?;
+            let port = SerialPort::new(allocator);
+            let keyboard = keyboard(allocator);
+            let device = build_device(allocator, "pass_man", serial, Shape::WithKeyboard)?;
+            let usb = UsbSerial { device, port };
             let reported_state = usb.device.state();
             Some(Self {
                 usb,
+                keyboard,
                 reported_state,
                 line: CommandLine::new(),
                 unread: [0; 64],
@@ -286,9 +374,18 @@ mod usb {
         }
     }
 
+    impl UsbLink<'_> {
+        fn poll_device(&mut self) {
+            let _ = self
+                .usb
+                .device
+                .poll(&mut [&mut self.usb.port, &mut self.keyboard]);
+        }
+    }
+
     impl Console for UsbLink<'_> {
         fn poll(&mut self) -> Option<Command> {
-            let _ = self.usb.device.poll(&mut [&mut self.usb.port]);
+            self.poll_device();
             let command = self.take_typed_text();
             self.report_state_change();
             self.send_log();
@@ -300,8 +397,15 @@ mod usb {
             let clock = SystemTimer;
             let started = clock.now_micros();
             while clock.now_micros().saturating_sub(started) < FLUSH_MICROS {
-                let _ = self.usb.device.poll(&mut [&mut self.usb.port]);
+                self.poll_device();
                 self.send_log();
+            }
+        }
+
+        fn send_key_report(&mut self, report: &Report) -> KeySend {
+            match self.keyboard.push_raw_input(report) {
+                Ok(_) => KeySend::Sent,
+                Err(_) => KeySend::Busy,
             }
         }
     }

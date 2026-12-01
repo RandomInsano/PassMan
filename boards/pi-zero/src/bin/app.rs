@@ -1,7 +1,8 @@
 //! The pass_man app: the password manager itself, linked at 0x20_0000 where the loader puts it.
 //!
-//! The Pirate Audio's screen shows the quick menu, worked with the hat's four buttons. Until there
-//! is a vault on the SD card, the entries are the core's made-up examples.
+//! The Pirate Audio's screen shows the quick menu, worked with the hat's four buttons; a text item
+//! chosen there is typed out over USB as a keyboard, one report per pass of the main loop. Until
+//! there is a vault on the SD card, the entries are the core's made-up examples.
 //!
 //! The console is UART0; on hardware the USB link runs beside it. `reboot` on either restarts the
 //! board into the loader, which is how `tools/deploy.sh` installs a new build. During bring-up the
@@ -14,10 +15,12 @@ use core::cell::RefCell;
 use critical_section::Mutex;
 use pass_man_core::bring_up::{RebootSchedule, WatchdogAction};
 use pass_man_core::command_line::Command;
-use pass_man_core::entry_store::EntryStore;
+use pass_man_core::entry_store::{Content, EntryStore, Kind};
+use pass_man_core::fixed_vec::FixedVec;
+use pass_man_core::keyboard::{Report, Typing, Untypeable};
 use pass_man_core::platform::Clock;
-use pass_man_core::quick_menu::{QuickMenu, Redraw};
-use pass_man_pi_zero::console::{Console, UartConsole};
+use pass_man_core::quick_menu::{Activity, Key, QuickMenu, Redraw, Response};
+use pass_man_pi_zero::console::{Console, KeySend, UartConsole};
 use pass_man_pi_zero::pirate_audio::{self, Display, PirateAudio};
 #[cfg(not(feature = "qemu"))]
 use pass_man_pi_zero::status_light::Blink;
@@ -27,8 +30,10 @@ use pass_man_pi_zero::uart::Uart;
 use pass_man_pi_zero::watchdog::Watchdog;
 use pass_man_pi_zero::{HANG_TIMEOUT_MICROS, log_line};
 
-/// Room for entries, packed; at most 2 KiB each, so at least a hundred fit.
-const ENTRY_STORE_BYTES: usize = 256 * 1024;
+/// Room for entries, packed: at least thirty of the longest text items, or hundreds of logins.
+const ENTRY_STORE_BYTES: usize = 1024 * 1024;
+/// The most keys one pass of the main loop can see pressed: one per button pin.
+const MOST_KEYS_AT_ONCE: usize = 5;
 /// Pixels `mipidsi` gathers per SPI write.
 const DISPLAY_BUFFER_BYTES: usize = 512;
 
@@ -47,6 +52,15 @@ struct Board<'display> {
     menu: QuickMenu,
     /// `None` when the display didn't start; the backlight then keeps blinking.
     display: Option<Display<'display>>,
+    /// The text item being typed, if any.
+    typist: Option<Typist>,
+}
+
+/// Typing one text item, read from the entries afresh for every report.
+struct Typist {
+    /// The item's index among the text items.
+    index: usize,
+    typing: Typing,
 }
 
 /// Called by the boot code once the stack and `.bss` are ready.
@@ -75,6 +89,7 @@ extern "C" fn boot_main() -> ! {
         lights,
         menu: QuickMenu::new(),
         display,
+        typist: None,
     };
     board.draw_menu();
     start_consoles(&mut board, uart)
@@ -116,19 +131,102 @@ fn with_entries<Output>(action: impl FnOnce(&mut Entries) -> Output) -> Option<O
     })
 }
 
+/// The text of text item `index`, if there is one.
+fn text_of(entries: &Entries, index: usize) -> Option<&str> {
+    match entries.get(Kind::Text, index)?.content {
+        Content::Text(text) => Some(text),
+        Content::Login { .. } => None,
+    }
+}
+
+impl Typist {
+    fn report(&self, entries: &Entries) -> Option<Report> {
+        self.typing.report(text_of(entries, self.index)?)
+    }
+
+    fn report_sent(&mut self, entries: &Entries) {
+        if let Some(text) = text_of(entries, self.index) {
+            self.typing.report_sent(text);
+        }
+    }
+}
+
 impl Board<'_> {
-    /// Passes button presses to the menu and redraws when it changed.
+    /// Passes button presses to the menu.
     fn service_hat(&mut self) {
         let now_micros = self.timer.now_micros();
-        let menu = &mut self.menu;
-        let mut redraw = Redraw::NotNeeded;
+        let mut keys = FixedVec::<Key, MOST_KEYS_AT_ONCE>::new();
         self.hat.poll(now_micros, |key| {
-            log_line!("key: {key:?}");
-            if with_entries(|entries| menu.press(key, entries)) == Some(Redraw::Needed) {
-                redraw = Redraw::Needed;
-            }
+            let _ = keys.try_push(key);
         });
-        if redraw == Redraw::Needed {
+        for index in 0..keys.len() {
+            if let Some(&key) = keys.get(index) {
+                self.press(key);
+            }
+        }
+    }
+
+    fn press(&mut self, key: Key) {
+        log_line!("key: {key:?}");
+        let menu = &mut self.menu;
+        match with_entries(|entries| menu.press(key, entries)) {
+            Some(Response::Redraw) => self.draw_menu(),
+            Some(Response::TypeText(index)) => self.start_typing(index),
+            Some(Response::StopTyping) => {
+                if let Some(typist) = self.typist.as_mut() {
+                    log_line!("typing: stopping");
+                    typist.typing.stop();
+                }
+            }
+            Some(Response::Unchanged) | None => {}
+        }
+    }
+
+    /// Starts typing text item `index`, unless it holds a character a US keyboard can't type.
+    fn start_typing(&mut self, index: usize) {
+        let started = with_entries(|entries| text_of(entries, index).map(Typing::start)).flatten();
+        match started {
+            Some(Ok(typing)) => {
+                log_line!("typing: text item {index}");
+                self.typist = Some(Typist { index, typing });
+                self.set_activity(Activity::Typing);
+            }
+            Some(Err(Untypeable { byte_offset })) => log_line!(
+                "typing: text item {index} has a character a US keyboard can't type at byte \
+                 {byte_offset}; nothing typed"
+            ),
+            None => log_line!("typing: no text item {index}"),
+        }
+    }
+
+    /// Sends the next keyboard report of the text being typed, if the host has read the last.
+    fn service_typing(&mut self, consoles: &mut impl Console) {
+        let Some(typist) = self.typist.as_mut() else {
+            return;
+        };
+        let Some(report) = with_entries(|entries| typist.report(entries)).flatten() else {
+            log_line!("typing: done, {} bytes typed", typist.typing.typed_bytes());
+            return self.finish_typing();
+        };
+        match consoles.send_key_report(&report) {
+            KeySend::Sent => {
+                with_entries(|entries| typist.report_sent(entries));
+            }
+            KeySend::Busy => {}
+            KeySend::NoKeyboard => {
+                log_line!("typing: no USB keyboard here");
+                self.finish_typing();
+            }
+        }
+    }
+
+    fn finish_typing(&mut self) {
+        self.typist = None;
+        self.set_activity(Activity::Idle);
+    }
+
+    fn set_activity(&mut self, activity: Activity) {
+        if self.menu.set_activity(activity) == Redraw::Needed {
             self.draw_menu();
         }
     }
@@ -184,7 +282,9 @@ fn run(board: &mut Board<'_>, consoles: &mut impl Console) -> ! {
         board.watchdog.feed(HANG_TIMEOUT_MICROS);
         board.service_hat();
         board.lights.poll(&board.timer);
-        match consoles.poll() {
+        let command = consoles.poll();
+        board.service_typing(consoles);
+        match command {
             Some(Command::Reboot) => reboot(board, consoles, "rebooting on request"),
             Some(Command::Unknown) => log_line!("unknown command; try: reboot"),
             Some(Command::TooLong) => log_line!("line too long"),
