@@ -22,7 +22,7 @@ library packaging.
 - The console is UART0 on GPIO 14/15 through a 3.3 V USB-serial adapter (`docs/serial-wiring.html`). The owner
   first chose USB CDC on the OTG port only (2026-11-30), then moved to the UART on 2026-12-01 after the Mac could
   not enumerate the Pi through any hub tried. On hardware the USB link still runs beside the UART and logs its
-  state. The log (`log.rs`, `log_line!`) keeps one 4 KiB `LogBuffer` per console (`log::Sink`): the UART drains
+  state. The log (`log.rs`, `log_line!`) keeps one 64 KiB `LogBuffer` per console (enough to show a whole text item) (`log::Sink`): the UART drains
   its copy a FIFO's worth (16 bytes) per pass, so the main loop never blocks; the app's USB port drains its copy
   while a terminal has it open (DTR), so `screen /dev/cu.usbmodemapp1` shows the whole log with the hat on.
 - `tools/`: `pi-zero-image.sh` (build + SD boot directory), `deploy.sh`/`deploy.py` (install over USB),

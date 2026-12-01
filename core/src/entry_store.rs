@@ -58,6 +58,8 @@ pub enum AddError {
     TextTooLong,
     /// The store has no room left for the record.
     StoreFull,
+    /// There is no entry at the index given.
+    NoSuchEntry,
 }
 
 /// The kinds of entry, each listed on its own in the menu.
@@ -90,6 +92,13 @@ pub enum Content<'text> {
     },
     /// Text of any number of lines (`\n` between them).
     Text(&'text str),
+}
+
+/// Bytes from `start` up to `end`.
+#[derive(Debug, Clone, Copy)]
+struct RecordSpan {
+    start: usize,
+    end: usize,
 }
 
 /// Entries packed into `BYTES` bytes.
@@ -187,26 +196,73 @@ impl<const BYTES: usize> EntryStore<BYTES> {
     /// store is unchanged.
     pub fn add(&mut self, entry: &Entry<'_>) -> Result<(), AddError> {
         let header = record_header(entry)?;
-        let [name, first, second] = entry.fields();
-        let pieces = [
-            header.as_slice(),
-            name.as_bytes(),
-            first.as_bytes(),
-            second.as_bytes(),
-        ];
-        let record_bytes = pieces.iter().map(|piece| piece.len()).sum::<usize>();
-        let end = self
-            .used
-            .checked_add(record_bytes)
-            .filter(|&end| end <= BYTES)
-            .ok_or(AddError::StoreFull)?;
-        let record = self
-            .bytes
-            .get_mut(self.used..end)
-            .ok_or(AddError::StoreFull)?;
-        copy_pieces(record, &pieces);
-        self.used = end;
+        self.splice(self.used, self.used, &record_pieces(&header, entry))?;
         self.count = self.count.saturating_add(1);
+        Ok(())
+    }
+
+    /// Puts `entry` in place of the entry at `index` (in the order of [`Self::entries`]).
+    ///
+    /// # Errors
+    /// As [`Self::add`], or [`AddError::NoSuchEntry`]; the store is unchanged.
+    pub fn replace(&mut self, index: usize, entry: &Entry<'_>) -> Result<(), AddError> {
+        let header = record_header(entry)?;
+        let span = self.record_span(index).ok_or(AddError::NoSuchEntry)?;
+        self.splice(span.start, span.end, &record_pieces(&header, entry))
+    }
+
+    /// Removes the entry at `index` (in the order of [`Self::entries`]); its bytes are zeroed.
+    ///
+    /// # Errors
+    /// [`AddError::NoSuchEntry`]; the store is unchanged.
+    pub fn remove(&mut self, index: usize) -> Result<(), AddError> {
+        let span = self.record_span(index).ok_or(AddError::NoSuchEntry)?;
+        self.splice(span.start, span.end, &[])?;
+        self.count = self.count.saturating_sub(1);
+        Ok(())
+    }
+
+    /// The entry at `index` among all entries, in the order of [`Self::entries`].
+    pub fn nth(&self, index: usize) -> Option<Entry<'_>> {
+        self.entries().nth(index)
+    }
+
+    /// Where the record at `index` lies in the buffer.
+    fn record_span(&self, index: usize) -> Option<RecordSpan> {
+        let used = self.bytes.get(..self.used)?;
+        let mut start = 0_usize;
+        for _ in 0..index {
+            start = start.checked_add(record_length(used.get(start..)?)?)?;
+        }
+        let end = start.checked_add(record_length(used.get(start..)?)?)?;
+        Some(RecordSpan { start, end })
+    }
+
+    /// Replaces the bytes from `start` up to `end` with `pieces`, moving later records to fit and
+    /// zeroing bytes freed at the end.
+    fn splice(&mut self, start: usize, end: usize, pieces: &[&[u8]]) -> Result<(), AddError> {
+        let inserted = pieces.iter().map(|piece| piece.len()).sum::<usize>();
+        let new_end = start.checked_add(inserted).ok_or(AddError::StoreFull)?;
+        let new_used = end
+            .checked_sub(start)
+            .and_then(|removed| self.used.checked_sub(removed))
+            .and_then(|kept| kept.checked_add(inserted))
+            .filter(|&new_used| new_used <= BYTES)
+            .ok_or(AddError::StoreFull)?;
+        let tail_fits =
+            self.bytes.get(end..self.used).is_some() && self.bytes.get(new_end..new_used).is_some();
+        if !tail_fits {
+            return Err(AddError::StoreFull);
+        }
+        self.bytes.copy_within(end..self.used, new_end);
+        copy_pieces(
+            self.bytes.get_mut(start..new_end).unwrap_or_default(),
+            pieces,
+        );
+        if let Some(freed) = self.bytes.get_mut(new_used..self.used) {
+            freed.zeroize();
+        }
+        self.used = new_used;
         Ok(())
     }
 
@@ -338,6 +394,33 @@ fn record_header(entry: &Entry<'_>) -> Result<[u8; HEADER_BYTES], AddError> {
     ])
 }
 
+/// The pieces of `entry`'s record, in order.
+fn record_pieces<'piece>(
+    header: &'piece [u8; HEADER_BYTES],
+    entry: &Entry<'piece>,
+) -> [&'piece [u8]; 4] {
+    let [name, first, second] = entry.fields();
+    [
+        header.as_slice(),
+        name.as_bytes(),
+        first.as_bytes(),
+        second.as_bytes(),
+    ]
+}
+
+/// The length of the record at the start of `bytes`, from its header.
+fn record_length(bytes: &[u8]) -> Option<usize> {
+    let mut rest = bytes.get(1..)?;
+    let lengths = [
+        take_length(&mut rest)?,
+        take_length(&mut rest)?,
+        take_length(&mut rest)?,
+    ];
+    lengths.iter().try_fold(HEADER_BYTES, |total, &length| {
+        total.checked_add(usize::from(length))
+    })
+}
+
 /// `text`'s length as header bytes, if it is at most `max_bytes`.
 fn field_length(text: &str, max_bytes: usize) -> Option<[u8; LENGTH_BYTES]> {
     u16::try_from(text.len())
@@ -448,6 +531,45 @@ mod tests {
         store.add(&login).unwrap();
         store.add(&note).unwrap();
         assert_eq!(store.entries().collect::<Vec<_>>(), [login, note]);
+    }
+
+    #[test]
+    fn replacing_and_removing_keep_the_other_entries_in_order() {
+        let mut store = EntryStore::<256>::new();
+        store.add_examples().unwrap();
+        store
+            .replace(1, &Entry::text("Mail", "now a note"))
+            .unwrap();
+        store
+            .replace(0, &Entry::login("Ex", "a-much-longer-username", "pw"))
+            .unwrap();
+        store.remove(2).unwrap();
+        let names: Vec<_> = store.entries().map(|entry| entry.name).collect();
+        assert_eq!(names, ["Ex", "Mail", "Typing test", "Shopping list"]);
+        assert_eq!(store.len(), 4);
+        assert_eq!(store.nth(1), Some(Entry::text("Mail", "now a note")));
+        assert_eq!(store.remove(4), Err(AddError::NoSuchEntry));
+        assert_eq!(store.replace(9, &EXAMPLES[0]), Err(AddError::NoSuchEntry));
+    }
+
+    #[test]
+    fn a_replacement_that_does_not_fit_leaves_the_store_unchanged() {
+        let mut store = EntryStore::<32>::new();
+        store.add(&Entry::login("a", "b", "c")).unwrap();
+        store.add(&Entry::login("d", "e", "f")).unwrap();
+        let big = Entry::login("a", "bbbbbbbbbbbbbbbbbbbb", "c");
+        assert_eq!(store.replace(0, &big), Err(AddError::StoreFull));
+        assert_eq!(store.nth(0), Some(Entry::login("a", "b", "c")));
+        assert_eq!(store.nth(1), Some(Entry::login("d", "e", "f")));
+    }
+
+    #[test]
+    fn removing_zeroes_the_freed_bytes() {
+        let mut store = EntryStore::<64>::new();
+        store.add(&Entry::login("a", "b", "secret")).unwrap();
+        store.remove(0).unwrap();
+        assert!(store.bytes.iter().all(|&byte| byte == 0));
+        assert!(store.is_empty());
     }
 
     #[test]

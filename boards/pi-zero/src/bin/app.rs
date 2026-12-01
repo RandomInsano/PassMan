@@ -15,13 +15,14 @@ use core::cell::RefCell;
 
 use critical_section::Mutex;
 use pass_man_core::bring_up::{RebootSchedule, WatchdogAction};
-use pass_man_core::command_line::Command;
 use pass_man_core::entry_store::EntryStore;
 use pass_man_core::fixed_vec::FixedVec;
 use pass_man_core::keyboard::{Report, Typing, Untypeable};
 use pass_man_core::platform::Clock;
 use pass_man_core::quick_menu::{Key, QuickMenu, Redraw, Response, TypeRequest, TypingEnd};
+use pass_man_core::shell::{Action, Shell, Terminal};
 use pass_man_pi_zero::console::{Console, KeySend, UartConsole};
+use pass_man_pi_zero::log;
 use pass_man_pi_zero::pirate_audio::{self, Display, PirateAudio};
 #[cfg(not(feature = "qemu"))]
 use pass_man_pi_zero::status_light::Blink;
@@ -42,6 +43,12 @@ type Entries = EntryStore<ENTRY_STORE_BYTES>;
 
 /// The entries live in `.bss`, not on the 32 KiB stack.
 static ENTRIES: Mutex<RefCell<Entries>> = Mutex::new(RefCell::new(EntryStore::new()));
+
+/// The console's shell holds a whole text item as it is typed, so it lives in `.bss` too.
+static SHELL: Mutex<RefCell<Shell>> = Mutex::new(RefCell::new(Shell::IDLE));
+
+/// The shell's output goes into the log, which every console shows.
+struct LogTerminal;
 
 /// Everything the main loop services besides the consoles.
 struct Board<'display> {
@@ -94,7 +101,16 @@ extern "C" fn boot_main() -> ! {
         typist: None,
     };
     board.draw_menu();
+    start_shell();
     start_consoles(&mut board, uart)
+}
+
+fn start_shell() {
+    critical_section::with(|section| {
+        if let Ok(mut shell) = SHELL.borrow(section).try_borrow_mut() {
+            shell.start(&mut LogTerminal);
+        }
+    });
 }
 
 fn add_example_entries() {
@@ -122,6 +138,24 @@ fn start_display<'buffer>(
             None
         }
     }
+}
+
+impl Terminal for LogTerminal {
+    fn write(&mut self, bytes: &[u8]) {
+        log::bytes(bytes);
+    }
+}
+
+/// Gives one typed byte to the shell.
+fn type_into_shell(byte: u8) -> Action {
+    critical_section::with(|section| {
+        let shell = SHELL.borrow(section).try_borrow_mut();
+        let entries = ENTRIES.borrow(section).try_borrow_mut();
+        match (shell, entries) {
+            (Ok(mut shell), Ok(mut entries)) => shell.input(byte, &mut entries, &mut LogTerminal),
+            (Err(_), _) | (_, Err(_)) => Action::Nothing,
+        }
+    })
 }
 
 /// Runs `action` on the entries; `None` if they are already borrowed (cannot happen while interrupts
@@ -166,7 +200,6 @@ impl Board<'_> {
     }
 
     fn press(&mut self, key: Key) {
-        log_line!("key: {key:?}");
         let menu = &mut self.menu;
         match with_entries(|entries| menu.press(key, entries)) {
             Some(Response::Redraw) => self.draw_menu(),
@@ -238,19 +271,22 @@ impl Board<'_> {
         }
     }
 
+    /// The console changed the entries: the menu's and the typing's indexes are out of date.
+    fn entries_changed(&mut self) {
+        if let Some(typist) = self.typist.as_mut() {
+            typist.stop();
+        }
+        self.menu = QuickMenu::new();
+        self.draw_menu();
+    }
+
     fn draw_menu(&mut self) {
         let Some(display) = self.display.as_mut() else {
             return;
         };
         let menu = self.menu;
-        let started = self.timer.now_micros();
-        match with_entries(|entries| menu.draw(entries, display)) {
-            Some(Ok(())) => {
-                let micros = self.timer.now_micros().saturating_sub(started);
-                log_line!("display: drew in {} ms", micros.div_ceil(1_000));
-            }
-            Some(Err(error)) => log_line!("display: drawing failed: {error:?}"),
-            None => {}
+        if let Some(Err(error)) = with_entries(|entries| menu.draw(entries, display)) {
+            log_line!("display: drawing failed: {error:?}");
         }
     }
 }
@@ -295,13 +331,16 @@ fn run(board: &mut Board<'_>, consoles: &mut impl Console) -> ! {
         board.watchdog.feed(HANG_TIMEOUT_MICROS);
         board.service_hat();
         board.lights.poll(&board.timer);
-        let command = consoles.poll();
+        let mut action = Action::Nothing;
+        consoles.poll(&mut |byte| match (type_into_shell(byte), action) {
+            (Action::Nothing, _) | (_, Action::Reboot) => {}
+            (later @ (Action::Reboot | Action::EntriesChanged), _) => action = later,
+        });
         board.service_typing(consoles);
-        match command {
-            Some(Command::Reboot) => reboot(board, consoles, "rebooting on request"),
-            Some(Command::Unknown) => log_line!("unknown command; try: reboot"),
-            Some(Command::TooLong) => log_line!("line too long"),
-            Some(Command::Nothing) | None => {}
+        match action {
+            Action::Reboot => reboot(board, consoles, "rebooting on request"),
+            Action::EntriesChanged => board.entries_changed(),
+            Action::Nothing => {}
         }
     }
 }

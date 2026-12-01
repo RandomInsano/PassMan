@@ -24,8 +24,9 @@ rustup component add llvm-tools --toolchain stable
 
 ## The consoles
 
-With the app running, `screen /dev/cu.usbmodemapp1 115200` shows its log since boot (up to 4 KiB) and takes
-commands (`reboot`). No extra wiring; works with the Pirate Audio fitted.
+With the app running, `screen /dev/cu.usbmodemapp1 115200` shows its log since boot (up to 64 KiB) and takes
+the console's commands (`help` lists them: list, show, add, edit, delete, reboot). No extra wiring; works
+with the Pirate Audio fitted. Both consoles share one session.
 
 Without USB, or to see the loader's log too, use the serial console:
 

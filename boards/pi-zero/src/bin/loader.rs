@@ -50,7 +50,7 @@ impl Loader<'_> {
     /// Feeds the watchdog and moves log text. Call on every pass of a waiting loop.
     fn tick(&mut self) {
         self.watchdog.feed(HANG_TIMEOUT_MICROS);
-        let _ = self.uart.poll();
+        self.uart.poll(&mut |_| {});
     }
 
     /// Starts the app in the region, or waits forever if there is none.

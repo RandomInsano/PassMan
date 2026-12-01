@@ -1,18 +1,15 @@
-//! The consoles: where log text goes and typed commands come from.
+//! The consoles: where log text goes and typed bytes come from (for `pass_man_core::shell`, which
+//! echoes them through the log).
 //!
 //! The main console is UART0 on GPIO 14/15: on hardware through a 3.3 V USB-serial adapter
 //! (docs/serial-wiring.html), in QEMU on the terminal running it. It drains [`crate::log`] a FIFO's
 //! worth at a time, so a long log never stalls the main loop, and [`Console::flush`] sends the rest
 //! before a reset. On hardware the USB link (a CDC-ACM serial port on the OTG connector) runs beside
 //! it with its own copy of the log ([`crate::log::Sink`]): it shows the log while a terminal has the
-//! port open, takes the same commands, and logs its state changes. The same USB device is also a
+//! port open, takes typing too, and logs its state changes. The same USB device is also a
 //! keyboard, which types text items out ([`Console::send_key_report`]).
 
-use pass_man_core::command_line::Command;
 use pass_man_core::keyboard::Report;
-
-/// Longest command line, in bytes.
-const COMMAND_LINE_BYTES: usize = 32;
 
 /// What became of a keyboard report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,9 +25,9 @@ pub enum KeySend {
 
 /// A console to service each pass of the main loop.
 pub trait Console {
-    /// Moves typed text and waiting log text, and returns a command if a line was finished. Never
+    /// Hands every byte typed since the last poll to `typed`, then sends waiting log text. Never
     /// blocks for long.
-    fn poll(&mut self) -> Option<Command>;
+    fn poll(&mut self, typed: &mut dyn FnMut(u8));
 
     /// Sends everything waiting, blocking until done; for just before a reset.
     fn flush(&mut self);
@@ -41,12 +38,11 @@ pub trait Console {
     }
 }
 
-/// Two consoles serviced together; a command from either counts.
+/// Two consoles serviced together; typing on either counts.
 impl<First: Console, Second: Console> Console for (First, Second) {
-    fn poll(&mut self) -> Option<Command> {
-        let first = self.0.poll();
-        let second = self.1.poll();
-        first.or(second)
+    fn poll(&mut self, typed: &mut dyn FnMut(u8)) {
+        self.0.poll(typed);
+        self.1.poll(typed);
     }
 
     fn flush(&mut self) {
@@ -68,9 +64,7 @@ pub use usb::{UsbLink, UsbSerial, usb_serial};
 pub use uart::UartConsole;
 
 mod uart {
-    use pass_man_core::command_line::{Command, CommandLine};
-
-    use super::{COMMAND_LINE_BYTES, Console};
+    use super::Console;
     use crate::log::{self, Sink};
     use crate::uart::Uart;
 
@@ -79,7 +73,6 @@ mod uart {
     pub struct UartConsole {
         uart: Uart,
         line_end: LineEnd,
-        line: CommandLine<COMMAND_LINE_BYTES>,
     }
 
     /// Where a CRLF stands: terminals want CRLF, the log holds plain LF.
@@ -95,23 +88,7 @@ mod uart {
             Self {
                 uart,
                 line_end: LineEnd::NotStarted,
-                line: CommandLine::new(),
             }
-        }
-
-        /// Echoes typed bytes into the log until a line finishes, and returns its command. Bytes
-        /// after it stay in the receive FIFO for the next poll, so no command is lost.
-        fn take_typed_text(&mut self) -> Option<Command> {
-            while let Some(byte) = self.uart.read_byte() {
-                match byte {
-                    b'\r' => log::bytes(b"\n"),
-                    _ => log::bytes(&[byte]),
-                }
-                if let Some(command) = self.line.push(byte) {
-                    return Some(command);
-                }
-            }
-            None
         }
 
         /// Sends log bytes until the transmit FIFO is full; the rest waits for the next poll.
@@ -157,10 +134,11 @@ mod uart {
     }
 
     impl Console for UartConsole {
-        fn poll(&mut self) -> Option<Command> {
-            let command = self.take_typed_text();
+        fn poll(&mut self, typed: &mut dyn FnMut(u8)) {
+            while let Some(byte) = self.uart.read_byte() {
+                typed(byte);
+            }
             self.send_log();
-            command
         }
 
         fn flush(&mut self) {
@@ -176,7 +154,6 @@ mod uart {
 mod usb {
     use core::fmt;
 
-    use pass_man_core::command_line::{Command, CommandLine};
     use usb_device::bus::UsbBusAllocator;
     use usb_device::device::{
         StringDescriptors, UsbDevice, UsbDeviceBuilder, UsbDeviceState, UsbVidPid,
@@ -190,7 +167,7 @@ mod usb {
     use pass_man_core::keyboard::Report;
     use pass_man_core::platform::Clock;
 
-    use super::{COMMAND_LINE_BYTES, Console, KeySend};
+    use super::{Console, KeySend};
     use crate::dwc2::Dwc2Bus;
     use crate::log::{self, Sink};
     use crate::timer::SystemTimer;
@@ -282,17 +259,12 @@ mod usb {
         )
     }
 
-    /// The app's USB serial port: shows the log while a terminal has it open, takes commands (typed
-    /// text is echoed through the log, so the UART shows it too), and logs its state changes.
+    /// The app's USB serial port: shows the log while a terminal has it open, takes typing, and
+    /// logs its state changes.
     pub struct UsbLink<'bus> {
         usb: UsbSerial<'bus>,
         keyboard: HIDClass<'bus, Dwc2Bus>,
         reported_state: UsbDeviceState,
-        line: CommandLine<COMMAND_LINE_BYTES>,
-        /// Typed bytes read from the port but not yet fed to `line` (after a finished command).
-        unread: [u8; 64],
-        unread_start: usize,
-        unread_end: usize,
     }
 
     impl<'bus> UsbLink<'bus> {
@@ -321,34 +293,16 @@ mod usb {
                 usb,
                 keyboard,
                 reported_state,
-                line: CommandLine::new(),
-                unread: [0; 64],
-                unread_start: 0,
-                unread_end: 0,
             })
         }
 
-        /// Reads a packet when none is waiting, echoing it into the log, then feeds bytes to the
-        /// command line until a line finishes; the rest waits for the next poll, so no command is
-        /// lost.
-        fn take_typed_text(&mut self) -> Option<Command> {
-            if self.unread_start == self.unread_end {
-                let count = self.usb.port.read(&mut self.unread).unwrap_or(0);
-                for &byte in self.unread.get(..count).unwrap_or_default() {
-                    match byte {
-                        b'\r' => log::bytes(b"\n"),
-                        _ => log::bytes(&[byte]),
-                    }
-                }
-                (self.unread_start, self.unread_end) = (0, count);
+        /// Hands the bytes of one received packet, if any, to `typed`.
+        fn take_typed_text(&mut self, typed: &mut dyn FnMut(u8)) {
+            let mut packet = [0_u8; 64];
+            let count = self.usb.port.read(&mut packet).unwrap_or(0);
+            for &byte in packet.get(..count).unwrap_or_default() {
+                typed(byte);
             }
-            while let Some(&byte) = self.unread.get(self.unread_start..self.unread_end)?.first() {
-                self.unread_start = self.unread_start.saturating_add(1);
-                if let Some(command) = self.line.push(byte) {
-                    return Some(command);
-                }
-            }
-            None
         }
 
         /// Sends waiting log text while a terminal has the port open (DTR raised).
@@ -384,12 +338,11 @@ mod usb {
     }
 
     impl Console for UsbLink<'_> {
-        fn poll(&mut self) -> Option<Command> {
+        fn poll(&mut self, typed: &mut dyn FnMut(u8)) {
             self.poll_device();
-            let command = self.take_typed_text();
+            self.take_typed_text(typed);
             self.report_state_change();
             self.send_log();
-            command
         }
 
         /// Best effort: keeps sending for up to 50 ms.

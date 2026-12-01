@@ -11,8 +11,9 @@ use core::fmt::{self, Write};
 use critical_section::Mutex;
 use pass_man_core::log_buffer::LogBuffer;
 
-/// Bytes of log text each sink holds while it isn't being read.
-pub const CAPACITY: usize = 4096;
+/// Bytes of log text each sink holds while it isn't being read: enough for the console to show
+/// the longest text item at once.
+pub const CAPACITY: usize = 64 * 1024;
 
 /// A console that reads the log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
