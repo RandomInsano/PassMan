@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Serial console wiring</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;600;700&family=IBM+Plex+Mono:wght@500&display=swap">
+<style>
+/* VOICE: a kit manual's wiring card: exact, calm, nothing extra.
+   IDEA: the silkscreen and wiring sheet that comes with a dev board.
+   PICTURE: the Pi Zero's header to scale, three coloured wires to the adapter.
+   COLOUR and TYPE: white ground, ink, PCB green board, wire colours carry meaning; IBM Plex.
+   LAYOUT: title, the drawing, the connection table, then the steps. */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#121513);--ink:light-dark(#141714,#e8ece8);--muted:light-dark(#4f5a52,#a7b2aa);
+  --rule:light-dark(#d6dbd7,#2c332e);--pcb:light-dark(#2f6b45,#2b5a3c);--pcb-edge:light-dark(#1f4d31,#3f7a54);--pad:#d8b25a;
+  --gnd:light-dark(#141714,#f2f2f2);--tx:light-dark(#c77700,#f0a933);--rx:light-dark(#1f6fc4,#62a8f0);--warn:light-dark(#b3261e,#ff8a80)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "IBM Plex Sans",system-ui,sans-serif;overflow-x:clip}
+.band{padding:clamp(24px,4vw,56px) max(5vw,16px);max-width:1240px;margin:0 auto}
+h1{font-size:clamp(32px,4.4vw,48px);line-height:1.05;margin:0 0 12px;text-wrap:balance;font-weight:700}
+h2{font-size:22px;margin:40px 0 10px}
+p{max-width:68ch;margin:0 0 12px}
+.lead{font-size:18px;color:var(--muted)}
+figure{margin:24px 0 0}
+svg.wiring{width:100%;height:auto;display:block}
+figcaption{color:var(--muted);font-size:14px;margin-top:8px;max-width:80ch}
+table{border-collapse:collapse;width:100%;max-width:900px;margin-top:8px}
+th,td{text-align:left;padding:10px 12px;border-bottom:1px solid var(--rule);vertical-align:top}
+th{font-size:14px;color:var(--muted);font-weight:600}
+.swatch{display:inline-block;width:28px;height:6px;border-radius:3px;vertical-align:middle;margin-right:8px}
+code{font:500 15px "IBM Plex Mono",ui-monospace,monospace;overflow-wrap:anywhere}
+ol{padding-left:1.3em;max-width:72ch}li{margin-bottom:10px}
+.warn{color:var(--warn);font-weight:600}
+@media(max-width:600px){table{font-size:14px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid var(--rule)}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:8em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;color:var(--muted)}}
+</style>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+<main class="band">
+<h1>Serial console wiring</h1>
+<p class="lead">Three wires from a 3.3 V USB-serial adapter to the Pi Zero's header: ground, and TX and RX crossed over. The Pirate Audio hat doesn't use these pins.</p>
+
+<figure>
+<svg class="wiring" viewBox="0 0 1000 540" role="img" aria-label="Pi Zero header pins 6, 8 and 10 on the edge row, third to fifth from the microSD end, wired to a USB-serial adapter: pin 6 to GND, pin 8 (GPIO14, TXD) to the adapter's RXD, pin 10 (GPIO15, RXD) to the adapter's TXD; the adapter's VCC stays unconnected.">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="currentColor"/>
+    </marker>
+  </defs>
+
+  <!-- Pi Zero board, top (component) side, 10 px per mm -->
+  <rect x="40" y="150" width="650" height="300" rx="30" fill="var(--pcb)" stroke="var(--pcb-edge)" stroke-width="3"/>
+  <text x="365" y="330" text-anchor="middle" font-size="22" font-weight="700" fill="#ffffff" opacity=".9">Raspberry Pi Zero</text>
+  <text x="365" y="354" text-anchor="middle" font-size="13" fill="#ffffff" opacity=".8">top side, header along the top edge</text>
+
+  <!-- microSD slot at the left end -->
+  <rect x="30" y="262" width="78" height="104" rx="6" fill="#b9bfbb" stroke="#7d8580"/>
+  <text x="69" y="388" text-anchor="middle" font-size="12" fill="#ffffff">microSD</text>
+
+  <!-- Bottom-edge connectors: mini HDMI 12.4 mm, USB 41.4 mm, PWR 54 mm -->
+  <rect x="124" y="424" width="112" height="34" rx="5" fill="#b9bfbb" stroke="#7d8580"/>
+  <text x="180" y="482" text-anchor="middle" font-size="12" fill="currentColor">mini HDMI</text>
+  <rect x="422" y="430" width="80" height="28" rx="5" fill="#b9bfbb" stroke="#7d8580"/>
+  <text x="462" y="482" text-anchor="middle" font-size="12" fill="currentColor">USB</text>
+  <rect x="540" y="430" width="80" height="28" rx="5" fill="#b9bfbb" stroke="#7d8580"/>
+  <text x="580" y="482" text-anchor="middle" font-size="12" fill="currentColor">PWR</text>
+  <text x="521" y="508" text-anchor="middle" font-size="12" fill="var(--muted)">either one powers the Pi</text>
+
+  <!-- Pirate Audio footprint over the header -->
+  <rect x="96" y="160" width="560" height="270" rx="18" fill="none" stroke="currentColor" stroke-dasharray="8 6" opacity=".55"/>
+  <text x="640" y="420" text-anchor="end" font-size="12" fill="#ffffff" opacity=".85">Pirate Audio sits here</text>
+
+  <!-- 2x20 header: pin 1 at 8.4 mm from the microSD end, 2.54 mm pitch.
+       Even pins on the edge row (y 185), odd pins on the inner row (y 210). -->
+  <g id="header">
+    <rect x="110" y="172" width="534" height="52" rx="4" fill="#111" opacity=".85"/>
+  </g>
+  <g fill="var(--pad)">
+    <rect x="118" y="204" width="12" height="12"/>
+  </g>
+  <g fill="var(--pad)" id="pads"></g>
+  <text x="124" y="240" text-anchor="middle" font-size="12" fill="#ffffff">pin 1</text>
+  <text x="124" y="166" text-anchor="middle" font-size="11" fill="currentColor">2</text>
+  <text x="149.4" y="166" text-anchor="middle" font-size="11" fill="currentColor">4</text>
+
+  <!-- Highlighted pins 6, 8, 10 -->
+  <circle cx="174.8" cy="185" r="9" fill="none" stroke="var(--gnd)" stroke-width="3"/>
+  <circle cx="200.2" cy="185" r="9" fill="none" stroke="var(--tx)" stroke-width="3"/>
+  <circle cx="225.6" cy="185" r="9" fill="none" stroke="var(--rx)" stroke-width="3"/>
+
+  <!-- Wires: lanes above the board, no crossings -->
+  <polyline points="780,170 760,170 760,70 174.8,70 174.8,176" fill="none" stroke="var(--gnd)" stroke-width="4" stroke-linejoin="round"/>
+  <polyline points="780,210 740,210 740,92 200.2,92 200.2,176" fill="none" stroke="var(--tx)" stroke-width="4" stroke-linejoin="round"/>
+  <polyline points="780,250 720,250 720,114 225.6,114 225.6,176" fill="none" stroke="var(--rx)" stroke-width="4" stroke-linejoin="round"/>
+  <text x="250" y="63" font-size="13" font-weight="600" fill="var(--gnd)">pin 6 GND ─ adapter GND</text>
+  <text x="250" y="85" font-size="13" font-weight="600" fill="var(--tx)">pin 8 TXD (GPIO 14) ─▶ adapter RXD</text>
+  <text x="250" y="107" font-size="13" font-weight="600" fill="var(--rx)">pin 10 RXD (GPIO 15) ◀─ adapter TXD</text>
+
+  <!-- USB-serial adapter -->
+  <rect x="780" y="130" width="180" height="210" rx="10" fill="none" stroke="currentColor" stroke-width="2"/>
+  <text x="870" y="122" text-anchor="middle" font-size="14" font-weight="700" fill="currentColor">USB-serial adapter</text>
+  <text x="870" y="320" text-anchor="middle" font-size="12" fill="var(--muted)">jumper set to 3.3 V</text>
+  <g font-size="13" fill="currentColor">
+    <rect x="774" y="164" width="12" height="12" fill="var(--pad)"/><text x="796" y="175">GND</text>
+    <rect x="774" y="204" width="12" height="12" fill="var(--pad)"/><text x="796" y="215">RXD</text>
+    <rect x="774" y="244" width="12" height="12" fill="var(--pad)"/><text x="796" y="255">TXD</text>
+    <rect x="774" y="284" width="12" height="12" fill="var(--pad)"/><text x="796" y="295">VCC</text>
+  </g>
+  <path d="M752,282 l16,16 M768,282 l-16,16" stroke="var(--warn)" stroke-width="3"/>
+  <text x="744" y="298" text-anchor="end" font-size="12" font-weight="600" fill="var(--warn)">leave unconnected</text>
+
+  <!-- Adapter to the Mac -->
+  <line x1="870" y1="340" x2="870" y2="430" stroke="currentColor" stroke-width="3" marker-end="url(#arrow)"/>
+  <text x="870" y="452" text-anchor="middle" font-size="13" fill="currentColor">USB to the Mac</text>
+  <text x="870" y="470" text-anchor="middle" font-size="12" fill="var(--muted)">/dev/cu.usbserial-…</text>
+</svg>
+<figcaption>Top view. Pins 6, 8 and 10 are the third, fourth and fifth pins on the edge row, counting from the microSD end; from underneath the board, count from the same end. TX and RX cross over: each side's transmit goes to the other's receive.</figcaption>
+</figure>
+
+<h2>Connections</h2>
+<table class="stack">
+  <thead><tr><th>Wire</th><th>Pi Zero header</th><th>Adapter</th><th>What it carries</th></tr></thead>
+  <tbody>
+    <tr><td><span class="swatch" style="background:var(--gnd)"></span>Ground</td><td>Pin 6 (GND)</td><td>GND</td><td>Common reference; connect it first</td></tr>
+    <tr><td><span class="swatch" style="background:var(--tx)"></span>Pi to Mac</td><td>Pin 8 (GPIO 14, TXD)</td><td>RXD</td><td>The log and console output</td></tr>
+    <tr><td><span class="swatch" style="background:var(--rx)"></span>Mac to Pi</td><td>Pin 10 (GPIO 15, RXD)</td><td>TXD</td><td>What you type</td></tr>
+    <tr><td>None</td><td>—</td><td>VCC</td><td>Not connected: the Pi has its own power</td></tr>
+  </tbody>
+</table>
+
+<h2>Steps</h2>
+<ol>
+  <li><span class="warn">Use a 3.3 V adapter, or set its jumper to 3.3 V.</span> The Pi's pins are 3.3 V and a 5 V adapter can damage them. FTDI, CP2102 and CH340 boards all come in 3.3 V versions.</li>
+  <li>Reach the pins under the hat. The Pirate Audio covers the whole header, so either solder three wires to the pins on the underside of the Pi, or fit a 2×20 stacking header between the Pi and the hat and clip onto the pins it leaves exposed.</li>
+  <li>Find pin 1 to check orientation: it has the square solder pad, at the microSD end. Pins 2 and 4 (5 V) sit beside it on the board edge, and must stay bare.</li>
+  <li>Connect GND, then the two crossed data wires. Leave the adapter's VCC unconnected and power the Pi from its own USB or PWR port.</li>
+  <li>Open the port on the Mac: <code>screen /dev/cu.usbserial-* 115200</code> (115200 baud, 8 data bits, no parity, 1 stop bit). Quit with Ctrl-A, then K.</li>
+</ol>
+<p>Pin positions are from pinout.xyz. The Pirate Audio uses GPIO 5, 6, 7, 9, 10, 11, 13, 16, 18, 19, 20, 21, 24 and 25, so GPIO 14 and 15 are free.</p>
+</main>
+<script>
+{
+  const pads = document.getElementById('pads');
+  const firstX = 124, pitch = 25.4;
+  let marks = '';
+  for (let column = 0; column < 20; column++) {
+    const x = firstX + column * pitch;
+    marks += `<circle cx="${x}" cy="185" r="5.5"/>`;
+    if (column > 0) marks += `<circle cx="${x}" cy="210" r="5.5"/>`;
+  }
+  pads.innerHTML = marks;
+}
+</script>
+</body>
+</html>
