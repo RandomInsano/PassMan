@@ -10,28 +10,34 @@
 //! 240×240 RGB565 pixels.
 
 use embedded_graphics::Drawable;
-use embedded_graphics::mono_font::MonoTextStyle;
 use embedded_graphics::mono_font::ascii::{FONT_6X10, FONT_10X20};
+use embedded_graphics::mono_font::{MonoFont, MonoTextStyleBuilder};
 use embedded_graphics::pixelcolor::Rgb565;
-use embedded_graphics::prelude::{DrawTarget, Point, Primitive, RgbColor, Size};
-use embedded_graphics::primitives::{PrimitiveStyle, Rectangle};
-use embedded_graphics::text::{Alignment, Baseline, Text, TextStyle, TextStyleBuilder};
+use embedded_graphics::prelude::{DrawTarget, Point, RgbColor, Size};
+use embedded_graphics::primitives::Rectangle;
+use embedded_graphics::text::{Baseline, Text};
 
 use crate::entry_store::{Content, Entry, EntryStore, Kind};
 use crate::fixed_vec::FixedVec;
 
 /// Screen width and height in pixels.
 const SCREEN_PIXELS: i32 = 240;
-/// Characters per row in the main font (10 pixels wide).
-const COLUMNS: usize = 24;
+/// Characters per row in the main font (10 pixels wide), leaving the margin on both sides: text
+/// that ran off the screen would make the display take it pixel by pixel.
+const COLUMNS: usize = 23;
 /// Rows below the title.
 const ROWS: usize = 9;
 /// Rows an entry scrolls by: a screenful less one, so the last row stays in view for context.
 const PAGE_ROWS: usize = ROWS - 1;
-const TITLE_TOP: i32 = 12;
-const TITLE_HEIGHT: u32 = 22;
-const ROWS_TOP: i32 = 38;
+/// The screen top to bottom, in bands that tile it exactly: hints, title, rows, a gap, hints.
+const HINTS_HEIGHT: i32 = 12;
+const TITLE_TOP: i32 = HINTS_HEIGHT;
+const TITLE_HEIGHT: i32 = 24;
+const ROWS_TOP: i32 = TITLE_TOP + TITLE_HEIGHT;
 const ROW_HEIGHT: i32 = 20;
+/// Below the last of the [`ROWS`] rows.
+const ROWS_BOTTOM: i32 = ROWS_TOP + 9 * ROW_HEIGHT;
+const BOTTOM_HINTS_TOP: i32 = SCREEN_PIXELS - HINTS_HEIGHT;
 /// Space between the screen's edge and the corner hints.
 const MARGIN: i32 = 2;
 /// Shown in place of a hidden password; always the same length, so it says nothing about the real
@@ -222,6 +228,36 @@ struct Wrapped<'text> {
 enum EntryRows<LoginRows, TextRows> {
     Login(LoginRows),
     Text(TextRows),
+}
+
+/// A full-width strip of the screen.
+#[derive(Debug, Clone, Copy)]
+struct Band {
+    top: i32,
+    height: i32,
+    background: Rgb565,
+}
+
+/// What a band shows: text against its left and right edges, in one font and colour.
+#[derive(Debug, Clone, Copy)]
+struct BandText<'text> {
+    left: &'text str,
+    right: &'text str,
+    font: &'static MonoFont<'static>,
+    color: Rgb565,
+}
+
+/// The rows of pixels a band's text sits on.
+#[derive(Debug, Clone, Copy)]
+struct Line {
+    top: i32,
+    bottom: i32,
+}
+
+/// Solid fills in one colour.
+#[derive(Debug, Clone, Copy)]
+struct Fill {
+    color: Rgb565,
 }
 
 impl QuickMenu {
@@ -656,6 +692,105 @@ impl Hints {
     };
 }
 
+impl Band {
+    const fn new(top: i32, height: i32, background: Rgb565) -> Self {
+        Self {
+            top,
+            height,
+            background,
+        }
+    }
+
+    const fn plain(top: i32, height: i32) -> Self {
+        Self::new(top, height, BACKGROUND)
+    }
+}
+
+impl<'text> BandText<'text> {
+    const EMPTY: Self = Self::left("", &FONT_6X10, TEXT);
+
+    const fn left(text: &'text str, font: &'static MonoFont<'static>, color: Rgb565) -> Self {
+        Self {
+            left: text,
+            right: "",
+            font,
+            color,
+        }
+    }
+
+    /// Two keys' hints in the small font.
+    const fn hints(left: &'static str, right: &'static str) -> Self {
+        Self {
+            left,
+            right,
+            font: &FONT_6X10,
+            color: HIGHLIGHT,
+        }
+    }
+
+    /// Pixels `text` takes across.
+    fn width(&self, text: &str) -> i32 {
+        let advance = self
+            .font
+            .character_size
+            .width
+            .saturating_add(self.font.character_spacing);
+        let characters = u32::try_from(text.chars().count()).unwrap_or(u32::MAX);
+        i32::try_from(advance.saturating_mul(characters)).unwrap_or(i32::MAX)
+    }
+
+    /// Draws `text` with its top left at `top_left`, every character cell on `background`.
+    fn draw<Target>(
+        &self,
+        text: &str,
+        top_left: Point,
+        background: Rgb565,
+        target: &mut Target,
+    ) -> Result<(), Target::Error>
+    where
+        Target: DrawTarget<Color = Rgb565>,
+    {
+        let style = MonoTextStyleBuilder::new()
+            .font(self.font)
+            .text_color(self.color)
+            .background_color(background)
+            .build();
+        Text::with_baseline(text, top_left, style, Baseline::Top).draw(target)?;
+        Ok(())
+    }
+}
+
+impl Fill {
+    /// Fills whole rows from `top` up to `bottom`; nothing if that is empty.
+    fn rows<Target>(self, top: i32, bottom: i32, target: &mut Target) -> Result<(), Target::Error>
+    where
+        Target: DrawTarget<Color = Rgb565>,
+    {
+        let line = Line { top, bottom };
+        self.span(line, 0, SCREEN_PIXELS, target)
+    }
+
+    /// Fills `line` from column `left` up to `right`; nothing if that is empty.
+    fn span<Target>(
+        self,
+        line: Line,
+        left: i32,
+        right: i32,
+        target: &mut Target,
+    ) -> Result<(), Target::Error>
+    where
+        Target: DrawTarget<Color = Rgb565>,
+    {
+        let width = u32::try_from(right.saturating_sub(left)).unwrap_or(0);
+        let height = u32::try_from(line.bottom.saturating_sub(line.top)).unwrap_or(0);
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        let area = Rectangle::new(Point::new(left, line.top), Size::new(width, height));
+        target.fill_solid(&area, self.color)
+    }
+}
+
 impl<'text> Wrapped<'text> {
     const fn new(line: &'text str) -> Self {
         Self { rest: Some(line) }
@@ -831,28 +966,40 @@ fn next(selected: usize, entry_count: usize) -> usize {
     }
 }
 
+/// Paints the whole screen as bands that tile it exactly, writing every pixel once: no clearing
+/// first, so nothing flickers, and text carries its background, so each character goes to the
+/// display as one block rather than pixel by pixel.
 fn draw_screen<Target>(screen: &Screen<'_>, target: &mut Target) -> Result<(), Target::Error>
 where
     Target: DrawTarget<Color = Rgb565>,
 {
-    target.clear(BACKGROUND)?;
-    draw_bar(TITLE_TOP.saturating_sub(1), TITLE_HEIGHT, TITLE_BAR, target)?;
-    let title_style = MonoTextStyle::new(&FONT_10X20, TEXT);
-    draw_text(
-        screen.title,
-        Point::new(MARGIN, TITLE_TOP),
-        title_style,
+    let hints = &screen.hints;
+    draw_band(
+        Band::plain(0, HINTS_HEIGHT),
+        BandText::hints(hints.up, hints.select),
         target,
     )?;
-    for index in 0..screen.rows.len() {
-        if let Some(row) = screen.rows.get(index) {
-            draw_row(index, row, target)?;
-        }
+    let title = BandText::left(fitted(screen.title), &FONT_10X20, TEXT);
+    draw_band(Band::new(TITLE_TOP, TITLE_HEIGHT, TITLE_BAR), title, target)?;
+    for index in 0..ROWS {
+        draw_row(index, screen.rows.get(index), target)?;
     }
-    draw_hints(&screen.hints, target)
+    let below_rows = Band::plain(ROWS_BOTTOM, BOTTOM_HINTS_TOP.saturating_sub(ROWS_BOTTOM));
+    draw_band(below_rows, BandText::EMPTY, target)?;
+    let bottom_hints = BandText::hints(hints.down, hints.back);
+    draw_band(
+        Band::plain(BOTTOM_HINTS_TOP, HINTS_HEIGHT),
+        bottom_hints,
+        target,
+    )
 }
 
-fn draw_row<Target>(index: usize, row: &Row<'_>, target: &mut Target) -> Result<(), Target::Error>
+/// Row `index` below the title; an empty band where there is no row.
+fn draw_row<Target>(
+    index: usize,
+    row: Option<&Row<'_>>,
+    target: &mut Target,
+) -> Result<(), Target::Error>
 where
     Target: DrawTarget<Color = Rgb565>,
 {
@@ -860,85 +1007,84 @@ where
         .unwrap_or(i32::MAX)
         .saturating_mul(ROW_HEIGHT)
         .saturating_add(ROWS_TOP);
-    let color = match row.style {
-        RowStyle::Plain => TEXT,
-        RowStyle::Label => LABEL,
-        RowStyle::Selected => {
-            draw_bar(top, ROW_HEIGHT.unsigned_abs(), HIGHLIGHT, target)?;
-            BACKGROUND
-        }
+    let (text, style) = row.map_or(("", RowStyle::Plain), |row| (row.text, row.style));
+    let (background, color) = match style {
+        RowStyle::Plain => (BACKGROUND, TEXT),
+        RowStyle::Label => (BACKGROUND, LABEL),
+        RowStyle::Selected => (HIGHLIGHT, BACKGROUND),
     };
-    let style = MonoTextStyle::new(&FONT_10X20, color);
-    draw_text(row.text, Point::new(MARGIN, top), style, target)
-}
-
-/// Each key's hint in its corner, in the small font.
-fn draw_hints<Target>(hints: &Hints, target: &mut Target) -> Result<(), Target::Error>
-where
-    Target: DrawTarget<Color = Rgb565>,
-{
-    let (left, right) = (Alignment::Left, Alignment::Right);
-    let (top, bottom) = (Baseline::Top, Baseline::Bottom);
-    let corners = [
-        (hints.up, left, top),
-        (hints.down, left, bottom),
-        (hints.select, right, top),
-        (hints.back, right, bottom),
-    ];
-    let style = MonoTextStyle::new(&FONT_6X10, HIGHLIGHT);
-    for (hint, alignment, baseline) in corners {
-        let placement = TextStyleBuilder::new()
-            .alignment(alignment)
-            .baseline(baseline)
-            .build();
-        Text::with_text_style(hint, corner(alignment, baseline), style, placement).draw(target)?;
-    }
-    Ok(())
-}
-
-/// The screen corner a hint with this placement is anchored to.
-const fn corner(alignment: Alignment, baseline: Baseline) -> Point {
-    let column = match alignment {
-        Alignment::Right => SCREEN_PIXELS.saturating_sub(MARGIN),
-        Alignment::Left | Alignment::Center => MARGIN,
-    };
-    let line = match baseline {
-        Baseline::Bottom | Baseline::Alphabetic => SCREEN_PIXELS.saturating_sub(1),
-        Baseline::Top | Baseline::Middle => 0,
-    };
-    Point::new(column, line)
-}
-
-fn draw_bar<Target>(
-    top: i32,
-    height: u32,
-    color: Rgb565,
-    target: &mut Target,
-) -> Result<(), Target::Error>
-where
-    Target: DrawTarget<Color = Rgb565>,
-{
-    Rectangle::new(
-        Point::new(0, top),
-        Size::new(SCREEN_PIXELS.unsigned_abs(), height),
+    let band = Band::new(top, ROW_HEIGHT, background);
+    draw_band(
+        band,
+        BandText::left(fitted(text), &FONT_10X20, color),
+        target,
     )
-    .into_styled(PrimitiveStyle::with_fill(color))
-    .draw(target)
 }
 
-/// Draws `text` with its top-left corner at `top_left`.
-fn draw_text<Target>(
-    text: &str,
-    top_left: Point,
-    style: MonoTextStyle<'_, Rgb565>,
+/// Paints `band` edge to edge with `text` on it: fills above and below the line of text, then
+/// the line itself.
+fn draw_band<Target>(
+    band: Band,
+    text: BandText<'_>,
     target: &mut Target,
 ) -> Result<(), Target::Error>
 where
     Target: DrawTarget<Color = Rgb565>,
 {
-    let placement: TextStyle = TextStyleBuilder::new().baseline(Baseline::Top).build();
-    Text::with_text_style(text, top_left, style, placement).draw(target)?;
-    Ok(())
+    let line_height = i32::try_from(text.font.character_size.height).unwrap_or(0);
+    let spare = band.height.saturating_sub(line_height);
+    let line = Line {
+        top: band.top.saturating_add(spare.checked_div(2).unwrap_or(0)),
+        bottom: band
+            .top
+            .saturating_add(spare.checked_div(2).unwrap_or(0))
+            .saturating_add(line_height),
+    };
+    let fill = Fill {
+        color: band.background,
+    };
+    fill.rows(band.top, line.top, target)?;
+    fill.rows(line.bottom, band.top.saturating_add(band.height), target)?;
+    draw_line(line, text, fill, target)
+}
+
+/// Paints one line of a band left to right: margin, left text, gap, right text, margin.
+fn draw_line<Target>(
+    line: Line,
+    text: BandText<'_>,
+    fill: Fill,
+    target: &mut Target,
+) -> Result<(), Target::Error>
+where
+    Target: DrawTarget<Color = Rgb565>,
+{
+    let left_end = MARGIN.saturating_add(text.width(text.left));
+    let right_start = SCREEN_PIXELS
+        .saturating_sub(MARGIN)
+        .saturating_sub(text.width(text.right));
+    fill.span(line, 0, MARGIN, target)?;
+    text.draw(text.left, Point::new(MARGIN, line.top), fill.color, target)?;
+    fill.span(line, left_end, right_start, target)?;
+    text.draw(
+        text.right,
+        Point::new(right_start, line.top),
+        fill.color,
+        target,
+    )?;
+    fill.span(
+        line,
+        SCREEN_PIXELS.saturating_sub(MARGIN),
+        SCREEN_PIXELS,
+        target,
+    )
+}
+
+/// The start of `text` that fits on a row; the rest is not drawn (it would leave the screen).
+fn fitted(text: &str) -> &str {
+    text.char_indices()
+        .nth(COLUMNS)
+        .and_then(|(end, _)| text.get(..end))
+        .unwrap_or(text)
 }
 
 #[cfg(test)]
@@ -954,15 +1100,17 @@ mod tests {
     use std::vec;
     use std::vec::Vec;
 
-    /// A 240×240 frame in memory.
+    /// A 240×240 frame in memory that counts how often each pixel is written.
     struct Frame {
         pixels: Vec<Rgb565>,
+        writes: Vec<u32>,
     }
 
     impl Frame {
         fn new() -> Self {
             Self {
                 pixels: vec![Rgb565::RED; 240 * 240],
+                writes: vec![0; 240 * 240],
             }
         }
 
@@ -990,6 +1138,7 @@ mod tests {
                     (usize::try_from(point.x), usize::try_from(point.y))
                 {
                     self.pixels[line * 240 + column] = color;
+                    self.writes[line * 240 + column] += 1;
                 }
             }
             Ok(())
@@ -1218,7 +1367,7 @@ mod tests {
     fn empty_and_long_text_lines_get_their_own_rows() {
         let text = "a\n\n123456789012345678901234567890\n";
         let rows: Vec<&str> = text_rows(text).map(|row| row.text).collect();
-        assert_eq!(rows, ["a", "", "123456789012345678901234", "567890"]);
+        assert_eq!(rows, ["a", "", "12345678901234567890123", "4567890"]);
     }
 
     #[test]
@@ -1352,18 +1501,51 @@ mod tests {
     }
 
     #[test]
-    fn drawing_covers_the_screen_and_marks_the_title_bar() {
+    fn the_bands_tile_the_screen() {
+        let rows = i32::try_from(ROWS).unwrap();
+        assert_eq!(ROWS_BOTTOM, ROWS_TOP + rows * ROW_HEIGHT);
+        const { assert!(ROWS_BOTTOM <= BOTTOM_HINTS_TOP) };
+        assert!(MARGIN + i32::try_from(COLUMNS).unwrap() * 10 <= SCREEN_PIXELS - MARGIN);
+    }
+
+    #[test]
+    fn every_screen_writes_each_pixel_exactly_once() {
+        let store = longest_login();
+        let examples = examples();
+        let mut menu = QuickMenu::new();
+        let mut screens = 0;
+        for keys in [
+            &[][..],
+            &[Key::Select],
+            &[Key::Select],
+            &[Key::Down, Key::Down],
+        ] {
+            press_all_or_none(&mut menu, &store, keys);
+            for entries in [&store, &examples] {
+                let mut frame = Frame::new();
+                menu.draw(entries, &mut frame).unwrap();
+                assert!(frame.writes.iter().all(|&count| count == 1));
+                screens += 1;
+            }
+        }
+        assert_eq!(screens, 8);
+    }
+
+    fn press_all_or_none(menu: &mut QuickMenu, store: &Store, keys: &[Key]) {
+        for &key in keys {
+            menu.press(key, store);
+        }
+    }
+
+    #[test]
+    fn drawing_marks_the_title_bar_and_the_selected_row() {
         let store = examples();
         let mut frame = Frame::new();
         QuickMenu::new().draw(&store, &mut frame).unwrap();
-        assert!(!frame.pixels.contains(&Rgb565::RED));
-        assert_eq!(
-            frame.at(239, usize::try_from(TITLE_TOP).unwrap() + 1),
-            TITLE_BAR
-        );
-        assert_eq!(
-            frame.at(239, usize::try_from(ROWS_TOP).unwrap() + 1),
-            HIGHLIGHT
-        );
+        let title_line = usize::try_from(TITLE_TOP).unwrap();
+        let first_row_line = usize::try_from(ROWS_TOP).unwrap();
+        assert_eq!(frame.at(239, title_line), TITLE_BAR);
+        assert_eq!(frame.at(239, first_row_line), HIGHLIGHT);
+        assert_eq!(frame.at(239, first_row_line + 20), BACKGROUND);
     }
 }

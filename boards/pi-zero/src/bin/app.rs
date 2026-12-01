@@ -243,8 +243,14 @@ impl Board<'_> {
             return;
         };
         let menu = self.menu;
-        if let Some(Err(error)) = with_entries(|entries| menu.draw(entries, display)) {
-            log_line!("display: drawing failed: {error:?}");
+        let started = self.timer.now_micros();
+        match with_entries(|entries| menu.draw(entries, display)) {
+            Some(Ok(())) => {
+                let micros = self.timer.now_micros().saturating_sub(started);
+                log_line!("display: drew in {} ms", micros.div_ceil(1_000));
+            }
+            Some(Err(error)) => log_line!("display: drawing failed: {error:?}"),
+            None => {}
         }
     }
 }
