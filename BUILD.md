@@ -5,7 +5,9 @@ Tools the scripts need, and one block to install them:
 - `rustup` with stable, plus the `nightly-2026-09-02` toolchain with `rust-src` and `clippy` (the Pi Zero's
   `armv6-none-eabihf` is a tier-3 target with no prebuilt `core`), and `llvm-tools` on stable for `llvm-objcopy`.
 - `jq` (Claude Code hooks), `qemu-system-arm` (QEMU boot check), `curl` and `shasum` (GPU firmware download).
-- `python3` (for `tools/deploy.py`; standard library only).
+- `python3` (for `tools/deploy.py` and `tools/make-test-card.sh`; standard library only).
+- `mtools` (`mformat`, for `tools/make-test-card.sh`: the FAT SD card image the QEMU boot check uses).
+  `brew install mtools`.
 
 ```sh
 brew install jq qemu

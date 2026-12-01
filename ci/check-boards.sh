@@ -14,15 +14,20 @@ release=boards/pi-zero/target/armv6-none-eabihf/release
   cargo build --locked --release --features qemu
 )
 
-# QEMU has no timeout of its own and macOS has no `timeout`: kill it after a few seconds.
+# QEMU has no timeout of its own and macOS has no `timeout`: kill it after a few seconds. The SD
+# card is a blank FAT image, as tools/make-test-card.sh writes.
 log=$(mktemp)
+card=$(mktemp)
+tools/make-test-card.sh "$card"
 qemu-system-arm -M raspi0 -display none -serial stdio -monitor none -no-reboot \
-  -kernel "$release/loader" -device "loader,file=$release/app" >"$log" 2>&1 &
+  -kernel "$release/loader" -device "loader,file=$release/app" \
+  -drive "if=sd,format=raw,file=$card" >"$log" 2>&1 &
 qemu=$!
 perl -e 'sleep 3'
 kill "$qemu" 2>/dev/null || true
 wait "$qemu" 2>/dev/null || true
-for expected in 'loader: starting the app' 'pass_man .* on Raspberry Pi Zero'; do
+rm -f "$card"
+for expected in 'loader: starting the app' 'pass_man .* on Raspberry Pi Zero' 'sd: card ready'; do
   if ! grep -q "$expected" "$log"; then
     echo "QEMU boot: no '$expected' on UART0. Output was:" >&2
     cat "$log" >&2

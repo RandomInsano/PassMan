@@ -17,7 +17,7 @@ run_step() {
   fi
 }
 
-for tool in jq qemu-system-arm; do
+for tool in jq qemu-system-arm mformat python3; do
   command -v "$tool" >/dev/null || { echo "missing tool: $tool (see BUILD.md)" >&2; exit 1; }
 done
 

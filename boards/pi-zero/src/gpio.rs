@@ -18,6 +18,8 @@ pub enum Function {
     Output,
     /// UART0 on GPIO 14/15, SPI0 on GPIO 7-11.
     Alternate0,
+    /// The SD host controller ("EMMC") on GPIO 48-53.
+    Alternate3,
 }
 
 /// The internal resistor on an input.
@@ -99,6 +101,7 @@ impl Function {
             Self::Input => 0b000,
             Self::Output => 0b001,
             Self::Alternate0 => 0b100,
+            Self::Alternate3 => 0b111,
         }
     }
 }

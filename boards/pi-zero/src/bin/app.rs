@@ -27,6 +27,7 @@ use pass_man_pi_zero::pirate_audio::{self, Display, PirateAudio};
 #[cfg(not(feature = "qemu"))]
 use pass_man_pi_zero::status_light::Blink;
 use pass_man_pi_zero::status_light::StatusLights;
+use pass_man_pi_zero::storage::Card;
 use pass_man_pi_zero::timer::SystemTimer;
 use pass_man_pi_zero::uart::Uart;
 use pass_man_pi_zero::watchdog::Watchdog;
@@ -88,6 +89,7 @@ extern "C" fn boot_main() -> ! {
     let hat = PirateAudio::init(&mut timer);
     let uart = UartConsole::new(Uart::init(&mut timer));
     add_example_entries();
+    probe_card(timer);
     let mut display_buffer = [0_u8; DISPLAY_BUFFER_BYTES];
     let display = start_display(&mut display_buffer, &mut timer, &mut lights);
     let mut board = Board {
@@ -111,6 +113,14 @@ fn start_shell() {
             shell.start(&mut LogTerminal);
         }
     });
+}
+
+/// Logs what is on the SD card.
+fn probe_card(timer: SystemTimer) {
+    let summary = Card::open(timer).and_then(|card| card.log_summary());
+    if let Err(error) = summary {
+        log_line!("sd: not usable: {error:?}");
+    }
 }
 
 fn add_example_entries() {

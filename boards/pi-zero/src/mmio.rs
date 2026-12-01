@@ -89,6 +89,24 @@ pub mod spi0 {
     pub const CLOCK_DIVIDER: Register = Register::at(0x20_4008);
 }
 
+/// The Arasan SD host controller, "EMMC" (datasheet section 5, which leaves out the bits an SDHCI
+/// 3.0 host defines; see `emmc.rs`): the SD card slot.
+pub mod emmc {
+    use super::Register;
+
+    pub const BLOCK_SIZE_COUNT: Register = Register::at(0x30_0004);
+    pub const ARGUMENT: Register = Register::at(0x30_0008);
+    pub const COMMAND: Register = Register::at(0x30_000C);
+    pub const RESPONSE_0: Register = Register::at(0x30_0010);
+    pub const DATA: Register = Register::at(0x30_0020);
+    pub const STATUS: Register = Register::at(0x30_0024);
+    pub const CONTROL_0: Register = Register::at(0x30_0028);
+    pub const CONTROL_1: Register = Register::at(0x30_002C);
+    pub const INTERRUPT: Register = Register::at(0x30_0030);
+    pub const INTERRUPT_MASK: Register = Register::at(0x30_0034);
+    pub const INTERRUPT_ENABLE: Register = Register::at(0x30_0038);
+}
+
 /// The free-running 1 MHz system timer (datasheet section 12).
 pub mod system_timer {
     use super::Register;

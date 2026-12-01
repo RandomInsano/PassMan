@@ -203,7 +203,7 @@ pub struct Dwc2Bus {
 /// Powers the USB core on through the GPU mailbox and probes it, logging the outcome. `None` if
 /// either step failed; the reason is in the log.
 pub fn start(clock: &impl Clock) -> Option<Hardware> {
-    if let Err(error) = crate::mailbox::power_on_usb(clock) {
+    if let Err(error) = crate::mailbox::power_on(crate::mailbox::Device::Usb, clock) {
         log_line!("usb: power on failed: {error:?}");
         return None;
     }

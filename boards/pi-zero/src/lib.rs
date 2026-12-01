@@ -13,6 +13,7 @@ pub mod boot;
 pub mod console;
 #[cfg(not(feature = "qemu"))]
 pub mod dwc2;
+pub mod emmc;
 pub mod gpio;
 pub mod interrupts;
 #[cfg(not(feature = "qemu"))]
@@ -21,6 +22,7 @@ pub mod mmio;
 pub mod pirate_audio;
 pub mod spi;
 pub mod status_light;
+pub mod storage;
 pub mod timer;
 pub mod uart;
 pub mod watchdog;
