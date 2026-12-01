@@ -1,0 +1,82 @@
+[package]
+name = "pass_man_pi_zero"
+version = "0.1.0"
+edition = "2024"
+description = "pass_man firmware for a bare-metal Raspberry Pi Zero (BCM2835) with a Pimoroni Pirate Audio hat"
+license = "MIT OR Apache-2.0"
+
+[lib]
+test = false
+doctest = false
+bench = false
+
+# The password manager. Linked at 0x20_0000, where the loader puts it.
+[[bin]]
+name = "app"
+test = false
+bench = false
+
+# Boots first (at 0x8000), takes a new app over USB, or starts the one the GPU firmware loaded.
+[[bin]]
+name = "loader"
+test = false
+bench = false
+
+[dependencies]
+pass_man_core = { path = "../../core" }
+embedded-hal = "1.0.0"
+# Single-core interrupt masking is implemented in src/interrupts.rs; its state is CPSR (32 bits).
+critical-section = { version = "1.2.0", features = ["restore-state-u32"] }
+usb-device = "0.3.2"
+usbd-serial = "0.2.2"
+
+[features]
+# Build for QEMU's raspi0 model: the console is UART0 (QEMU has no USB device controller), and the
+# watchdog is never armed to detect hangs, because QEMU resets the moment it is armed.
+qemu = []
+
+[profile.dev]
+opt-level = "s"
+
+[profile.release]
+codegen-units = 1
+debug = true
+lto = "fat"
+opt-level = "s"
+
+# One lint list for the library and both binaries. Same rules as core/src/lib.rs; thresholds in
+# ../../clippy.toml.
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "deny"
+unreachable_pub = "deny"
+
+[lints.clippy]
+# Release builds never panic; checked arithmetic and conversions.
+unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+string_slice = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+arithmetic_side_effects = "deny"
+as_conversions = "deny"
+cast_possible_truncation = "deny"
+cast_possible_wrap = "deny"
+cast_sign_loss = "deny"
+float_arithmetic = "deny"
+large_stack_arrays = "deny"
+large_stack_frames = "deny"
+# Readability.
+too_many_arguments = "deny"
+too_many_lines = "deny"
+cognitive_complexity = "deny"
+fn_params_excessive_bools = "deny"
+struct_excessive_bools = "deny"
+wildcard_enum_match_arm = "deny"
+min_ident_chars = "deny"
+many_single_char_names = "deny"
+similar_names = "deny"
+allow_attributes_without_reason = "deny"

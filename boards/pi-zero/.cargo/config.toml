@@ -1,0 +1,14 @@
+[build]
+target = "armv6-none-eabihf"
+# Keep build output in this directory, overriding any user-level target-dir.
+target-dir = "target"
+
+[unstable]
+build-std = ["core"]
+# Provides memcpy/memset, which nothing else supplies on bare metal.
+build-std-features = ["compiler-builtins-mem"]
+
+[target.armv6-none-eabihf]
+rustflags = ["-C", "target-cpu=arm1176jzf-s"]
+# `cargo run` boots the image in QEMU's Raspberry Pi Zero model.
+runner = "../../tools/qemu-pi-zero.sh"

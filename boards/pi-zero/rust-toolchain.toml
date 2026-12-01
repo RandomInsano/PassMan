@@ -1,0 +1,4 @@
+# armv6-none-eabihf is a tier-3 target with no prebuilt core, so it needs nightly and -Zbuild-std.
+[toolchain]
+channel = "nightly-2026-09-02"
+components = ["rust-src", "clippy"]
