@@ -5,7 +5,7 @@
 
 use core::ops::ControlFlow;
 
-use embedded_sdmmc::{RawVolume, TimeSource, Timestamp, VolumeIdx, VolumeManager};
+use embedded_sdmmc::{Mode, RawFile, RawVolume, TimeSource, Timestamp, VolumeIdx, VolumeManager};
 
 use crate::emmc::{SdCard, SdError};
 use crate::timer::SystemTimer;
@@ -61,6 +61,52 @@ impl Card {
         match label {
             Some(label) => log_line!("sd: card ready; volume {label}, {count} entries at the top"),
             None => log_line!("sd: card ready; unlabelled volume, {count} entries at the top"),
+        }
+        Ok(())
+    }
+
+    /// Makes `name` in the top directory a file of `length` bytes, which `supply` provides a block
+    /// at a time: it gets each block's offset and a buffer to fill completely.
+    ///
+    /// # Errors
+    /// [`StorageError`] if the file can't be created or written; it may then be partly written.
+    pub fn replace_file(
+        &self,
+        name: &str,
+        length: u32,
+        supply: impl FnMut(u32, &mut [u8]),
+    ) -> Result<(), StorageError> {
+        let root = self.files.open_root_dir(self.boot)?;
+        let file = self
+            .files
+            .open_file_in_dir(root, name, Mode::ReadWriteCreateOrTruncate);
+        let written = file.map(|file| {
+            let written = self.write_blocks(file, length, supply);
+            let closed = self.files.close_file(file);
+            written.and(closed)
+        });
+        let closed = self.files.close_dir(root);
+        written??;
+        closed?;
+        Ok(())
+    }
+
+    fn write_blocks(
+        &self,
+        file: RawFile,
+        length: u32,
+        mut supply: impl FnMut(u32, &mut [u8]),
+    ) -> Result<(), embedded_sdmmc::Error<SdError>> {
+        let mut block = [0_u8; 512];
+        let mut offset: u32 = 0;
+        while offset < length {
+            let size = length.saturating_sub(offset).min(512);
+            let chunk = block
+                .get_mut(..usize::try_from(size).unwrap_or(512))
+                .unwrap_or_default();
+            supply(offset, chunk);
+            self.files.write(file, chunk)?;
+            offset = offset.saturating_add(size);
         }
         Ok(())
     }

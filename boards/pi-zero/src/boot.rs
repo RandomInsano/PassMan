@@ -104,6 +104,24 @@ impl LoadRegion {
         Ok(())
     }
 
+    /// Copies `bytes.len()` bytes from `offset` in the region into `bytes`.
+    ///
+    /// # Errors
+    /// [`OutOfRegion`] if they would end past [`LOAD_LIMIT_BYTES`]; `bytes` is untouched then.
+    pub fn read(&self, offset: u32, bytes: &mut [u8]) -> Result<(), OutOfRegion> {
+        let end = u64::from(offset).saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        if end > u64::from(LOAD_LIMIT_BYTES) {
+            return Err(OutOfRegion);
+        }
+        let start = LOAD_ADDRESS.saturating_add(usize::try_from(offset).map_err(|_| OutOfRegion)?);
+        for (address, byte) in (start..).zip(bytes) {
+            // SAFETY: `address` is inside the region (checked above), which no Rust object owns
+            // while the loader runs (`claim`'s contract).
+            *byte = unsafe { ptr::read_volatile(ptr::with_exposed_provenance::<u8>(address)) };
+        }
+        Ok(())
+    }
+
     /// Whether the region starts with an app image: the marker word at offset 4.
     pub fn holds_app(&self) -> bool {
         let address = LOAD_ADDRESS.saturating_add(4);

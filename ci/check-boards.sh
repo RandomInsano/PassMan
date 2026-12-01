@@ -26,8 +26,21 @@ qemu=$!
 perl -e 'sleep 3'
 kill "$qemu" 2>/dev/null || true
 wait "$qemu" 2>/dev/null || true
-rm -f "$card"
-for expected in 'loader: starting the app' 'pass_man .* on Raspberry Pi Zero' 'sd: card ready'; do
+# The QEMU loader saves the start of the app it was given to the card, as it would one received
+# over USB: it must match the app as it sits in memory (the ELF's loadable bytes).
+saved=$(mktemp)
+flat=$(mktemp)
+config=$(mktemp)
+printf 'drive x: file="%s" partition=1\nmtools_skip_check=1\n' "$card" >"$config"
+MTOOLSRC=$config mcopy -o x:APP.IMG "$saved"
+"$(find "$(rustc --print sysroot)" -name llvm-objcopy | head -1)" -O binary "$release/app" "$flat"
+if ! head -c 65536 "$flat" | cmp -s - "$saved"; then
+  echo "QEMU boot: the APP.IMG the loader saved differs from the app" >&2
+  exit 1
+fi
+rm -f "$card" "$saved" "$flat" "$config"
+for expected in 'loader: starting the app' 'pass_man .* on Raspberry Pi Zero' 'sd: card ready' \
+  'loader: saved 65536 bytes'; do
   if ! grep -q "$expected" "$log"; then
     echo "QEMU boot: no '$expected' on UART0. Output was:" >&2
     cat "$log" >&2

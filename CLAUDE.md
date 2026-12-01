@@ -127,8 +127,12 @@ mechanically, add it to `clippy.toml`, the `core/src/lib.rs` lints or `ci/check-
 - `deploy.sh` only replaces the app. A loader change reaches the Pi only by copying `loader.img` to the SD card,
   so the loader on the card can lag the source; `deploy.py` therefore also counts the app's port coming back as
   success, since loaders before the 200 ms linger drop off the bus before their `OK` is read.
-- `config.txt`'s `initramfs app.img 0x200000` is what lets the loader fall back without an SD driver. Until there
-  is one, deploys only reach RAM: a Pi started without the host serving runs the app last copied to the card.
-- Never write to the user's SD card without asking; the vault format will reserve a raw region of it.
+- `config.txt`'s `initramfs app.img 0x200000` is what lets the loader fall back: the GPU firmware loads the card's
+  `app.img` before the loader runs. Since 2026-12-01 a loader that receives an app over USB also saves it to
+  `APP.IMG` on the card (`storage::Card::replace_file`), so deploys survive a power cycle, but only once that
+  loader is on the card; older loaders leave deploys in RAM. The QEMU loader saves the first 64 KiB of the app it
+  was given, so `ci/check-boards.sh` can check the write path.
+- The owner allowed writes to the SD card in the Pi on 2026-12-01 (the vault lives in a file on its FAT boot
+  partition). Ask before touching any other card.
 - Each board pins `target-dir = "target"` in its own `.cargo/config.toml`. Clippy finds the root `clippy.toml`
   through `CLIPPY_CONF_DIR`, which `ci/check-boards.sh` sets; set it yourself when running clippy by hand.
