@@ -20,7 +20,7 @@ use embedded_graphics::primitives::{
 };
 use embedded_graphics::text::{Baseline, Text};
 
-use crate::layout::{
+use crate::ui::layout::{
     BAND_HEIGHT, BOTTOM_BAND_Y, CARD_RADIUS, CARD_WIDTH, CARD_X, CELL_HEIGHT, CELL_WIDTH,
     HEADER_HEIGHT, HEADER_INSET, HEADER_Y, HINT_INSET, LINE_PITCH, PANEL_COLUMNS, PANEL_PAD_X,
     PANEL_PAD_Y, READING_HEIGHT, READING_WIDTH, READING_X, READING_Y, ROW_COLUMNS, ROW_RADIUS,
@@ -28,7 +28,7 @@ use crate::layout::{
     SCROLL_X, SCROLL_Y, STATUS_DOT, STATUS_GAP, TEXT_FOOTER_Y, TEXT_PANEL_HEIGHT, TEXT_PANEL_Y,
     TEXT_WINDOW_LINES, TOP_BAND_Y,
 };
-use crate::theme::{
+use crate::ui::theme::{
     AMBER, BG, BORDER, CORAL, HINT, INK, MINT, MUTED, ORANGE, SURFACE, TEXT, TRACK,
 };
 

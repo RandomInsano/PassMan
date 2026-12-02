@@ -1,5 +1,5 @@
 //! Drawing the quick menu: each screen of UI design B is a composition of the widgets in
-//! [`crate::widgets`], [`crate::cards`] and [`crate::manual`], painted over a cleared screen.
+//! [`crate::ui::widgets`], [`crate::ui::cards`] and [`crate::ui::manual`], painted over a cleared screen.
 
 use embedded_graphics::prelude::{Point, Size};
 use embedded_graphics::primitives::Rectangle;
@@ -9,13 +9,13 @@ use super::{
     LOGIN_PARTS, LockNote, LoginItem, PIN_LENGTH, QuickMenu, TRIES_LEFT, View, last_first_line,
     text_rows,
 };
-use crate::cards::{Badge, Card, CardProgress, CardState, Icon, NoticePanel, PinEntry, Tone};
-use crate::layout::{
+use crate::ui::cards::{Badge, Card, CardProgress, CardState, Icon, NoticePanel, PinEntry, Tone};
+use crate::ui::layout::{
     BODY_Y, CARD_GAP, CARD_HEIGHT, LINE_PITCH, LIST_ROWS, LIST_TOP_PAD, SCREEN, TEXT_WINDOW_LINES,
 };
-use crate::manual::Manual;
-use crate::theme::BG;
-use crate::widgets::{
+use crate::ui::manual::Manual;
+use crate::ui::theme::BG;
+use crate::ui::widgets::{
     Canvas, Header, HintBands, ListRow, ListScrollBar, ReadingProgress, RowState, ShortText,
     Status, TextPanel,
 };

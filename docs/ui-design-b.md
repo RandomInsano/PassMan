@@ -1,6 +1,6 @@
 # UI design B ("technical, but friendly") - build brief
 
-Status: design agreed with the owner on 2026-12-01; built 2026-12-01 in `core` (`theme`, `layout`, `widgets`, `cards`, `manual`, `quick_menu`, drawn through `quick_menu/screens.rs`), not yet seen on the panel. Where the build differs from this brief: the diagram frame's corners are solid (dashes only on the straight sides); a PIN that is off shows "PIN is off" with no slots; "show password" is gone (no place in B yet); demo entries are `entry_store::DEMO` and `setup` clears them.
+Status: design agreed with the owner on 2026-12-01; built 2026-12-01 in `core` (`ui::{theme, layout, widgets, cards, manual, framebuffer}`, composed by `quick_menu` and `quick_menu/screens.rs`), not yet seen on the panel. Where the build differs from this brief: the diagram frame's corners are solid (dashes only on the straight sides); a PIN that is off shows "PIN is off" with no slots; "show password" is gone (no place in B yet); demo entries are `entry_store::DEMO` and `setup` clears them.
 
 Source of truth for pixels: the Design artifact "Pass Man UI flows", page "B: Technical and friendly"
 (https://claude.ai/code/artifact/ba9b3875-9edb-42d5-a548-28ba6a1cd529; read it with the Artifact tool's `read` action,

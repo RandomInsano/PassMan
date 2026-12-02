@@ -1,7 +1,7 @@
 //! The larger pieces of UI design B: the card (a badge beside two lines of text), the progress bar
 //! along a typing card's foot, the notice panel and the lock screen's PIN entry.
 //!
-//! Like [`crate::widgets`], each is a small struct of borrowed data that draws itself on any
+//! Like [`crate::ui::widgets`], each is a small struct of borrowed data that draws itself on any
 //! RGB565 `embedded-graphics` target and keeps no state.
 
 use embedded_graphics::Drawable;
@@ -11,16 +11,16 @@ use embedded_graphics::primitives::{
     Circle, Line, Primitive, PrimitiveStyle, PrimitiveStyleBuilder, Rectangle,
 };
 
-use crate::layout::{
+use crate::ui::layout::{
     BADGE, CARD_BAR_BOTTOM, CARD_BAR_HEIGHT, CARD_BAR_RIGHT, CARD_COLUMNS, CARD_HEIGHT,
     CARD_ICON_TEXT_X, CARD_RADIUS, CARD_TEXT_X, CARD_WIDTH, CARD_X, ICON_BADGE, LINE_PITCH,
     NOTICE_HEIGHT, NOTICE_Y, PANEL_COLUMNS, PANEL_PAD_X, SCREEN,
 };
-use crate::theme::{
+use crate::ui::theme::{
     AMBER, BG, BORDER, CORAL, DIM, HINT, INK, INK_LABEL, MINT, MUTED, SURFACE, SURFACE_DONE, TEXT,
     TRACK,
 };
-use crate::widgets::{
+use crate::ui::widgets::{
     Canvas, Ink, ShortText, draw_fitted, draw_text, draw_tick, fitted, outlined, proportion,
     rounded, shifted, text_width,
 };

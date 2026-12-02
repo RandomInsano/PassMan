@@ -18,13 +18,13 @@ use critical_section::Mutex;
 use pass_man_core::entry_store::EntryId;
 use pass_man_core::entry_store::EntryStore;
 use pass_man_core::fixed_vec::FixedVec;
-use pass_man_core::framebuffer::{FrameBuffer, SIDE};
 use pass_man_core::keyboard::{Report, Typing, Untypeable};
 use pass_man_core::platform::Clock;
 use pass_man_core::quick_menu::{
     Gate, Key, LockNote, Pin, QuickMenu, Redraw, Response, TypeRequest, TypingEnd,
 };
 use pass_man_core::shell::{Access, Action, Shell, Terminal};
+use pass_man_core::ui::framebuffer::{FrameBuffer, SIDE};
 use pass_man_core::vault;
 use pass_man_pi_zero::console::{Console, KeySend, UartConsole};
 use pass_man_pi_zero::firmware_update::{self, APP_FILE, BACKUP_FILE, Update, UpdateState};

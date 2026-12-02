@@ -17,8 +17,8 @@
 use zeroize::Zeroize;
 
 use crate::entry_store::{Content, Entry, EntryStore, Kind};
-use crate::layout::{PANEL_COLUMNS, TEXT_WINDOW_LINES};
-use crate::manual::Manual;
+use crate::ui::layout::{PANEL_COLUMNS, TEXT_WINDOW_LINES};
+use crate::ui::manual::Manual;
 use crate::vault::{PIN_LENGTH, PIN_SYMBOLS};
 
 mod screens;
@@ -817,7 +817,7 @@ mod tests {
     use super::*;
     use crate::entry_store::{MAX_NAME_BYTES, MAX_PASSWORD_BYTES, MAX_USERNAME_BYTES};
     use crate::test_frame::{Frame, UNTOUCHED};
-    use crate::theme::{
+    use crate::ui::theme::{
         AMBER, CORAL, HINT, INK, INK_LABEL, MUTED, ORANGE, SURFACE, SURFACE_DONE, TEXT, TRACK,
     };
     use crate::vault::MAX_PIN_FAILURES;
@@ -962,7 +962,7 @@ mod tests {
         let frame = drawn(&menu, &store);
         assert_eq!(frame.count(TRACK), 0);
         assert!(
-            frame.has_in(crate::theme::DIM, (0, 166, 240, 232)),
+            frame.has_in(crate::ui::theme::DIM, (0, 166, 240, 232)),
             "three lines"
         );
     }
@@ -1162,7 +1162,7 @@ mod tests {
         assert_eq!(card_fill(&frame, 1), AMBER);
         assert_eq!(card_fill(&frame, 2), SURFACE);
         assert!(
-            frame.has_in(crate::theme::MINT, (14, 63, 36, 85)),
+            frame.has_in(crate::ui::theme::MINT, (14, 63, 36, 85)),
             "a tick on the first"
         );
     }

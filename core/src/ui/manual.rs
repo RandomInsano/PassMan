@@ -12,10 +12,12 @@ use embedded_graphics::draw_target::DrawTargetExt;
 use embedded_graphics::prelude::{Point, Size};
 use embedded_graphics::primitives::{Circle, Primitive, PrimitiveStyle, Rectangle};
 
-use crate::cards::draw_centred;
-use crate::layout::{BODY_HEIGHT, BODY_Y, CARD_RADIUS, CARD_WIDTH, CARD_X, CELL_HEIGHT, SCREEN};
-use crate::theme::{BG, BORDER, HINT, INK, MINT, MUTED, SURFACE, SURFACE_DONE, TEXT};
-use crate::widgets::{
+use crate::ui::cards::draw_centred;
+use crate::ui::layout::{
+    BODY_HEIGHT, BODY_Y, CARD_RADIUS, CARD_WIDTH, CARD_X, CELL_HEIGHT, SCREEN,
+};
+use crate::ui::theme::{BG, BORDER, HINT, INK, MINT, MUTED, SURFACE, SURFACE_DONE, TEXT};
+use crate::ui::widgets::{
     Canvas, Ink, draw_fitted, draw_text, fitted, outlined, rounded, shifted, text_width,
 };
 
@@ -132,7 +134,7 @@ impl Manual {
     }
 
     /// Pixels seen so far, the window's own included, and pixels in all: for
-    /// [`crate::widgets::ReadingProgress`].
+    /// [`crate::ui::widgets::ReadingProgress`].
     pub fn seen(self) -> (usize, usize) {
         let viewed = self.offset.saturating_add(BODY_HEIGHT);
         (
@@ -207,7 +209,7 @@ fn draw_step<Target: Canvas>(
     Circle::new(disc, PILL_DISC)
         .into_styled(PrimitiveStyle::with_fill(BORDER))
         .draw(target)?;
-    let mut digit = crate::widgets::ShortText::<3>::new();
+    let mut digit = crate::ui::widgets::ShortText::<3>::new();
     let _ = core::fmt::Write::write_fmt(&mut digit, format_args!("{number}"));
     let digit_at = shifted(disc, 5, 0);
     draw_text(

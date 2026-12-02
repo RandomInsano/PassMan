@@ -64,23 +64,18 @@
     )
 )]
 
-pub mod cards;
 pub mod crc32;
 pub mod debounce;
 pub mod entry_store;
 pub mod fixed_vec;
-pub mod framebuffer;
 pub mod image_transfer;
 pub mod keyboard;
-pub mod layout;
 pub mod log_buffer;
-pub mod manual;
 pub mod platform;
 pub mod quick_menu;
 pub mod shell;
-pub mod theme;
+pub mod ui;
 pub mod vault;
-pub mod widgets;
 
 #[cfg(test)]
 mod test_frame;
