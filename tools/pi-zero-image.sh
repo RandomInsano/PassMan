@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Builds the Pi Zero loader and app and assembles the SD card's boot directory: the GPU firmware,
-# config.txt, loader.img and app.img. Prints the directory's path. The GPU firmware is downloaded once into target/ and
+# Builds the Pi Zero app and assembles the SD card's boot directory: the GPU firmware, config.txt
+# and app.img. Prints the directory's path. The GPU firmware is downloaded once into target/ and
 # checked against pinned SHA-256 sums (BUILD.md explains how to update them).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -26,10 +26,8 @@ done
 
 (cd "$board" && cargo build --release --locked "$@" >&2)
 objcopy=$(rustc +stable --print sysroot)/lib/rustlib/$(rustc +stable -vV | sed -n 's/^host: //p')/bin/llvm-objcopy
-for binary in loader app; do
-  "$objcopy" -O binary "$board/target/armv6-none-eabihf/release/$binary" "$out/$binary.img"
-done
-rm -f "$out/kernel.img"
+"$objcopy" -O binary "$board/target/armv6-none-eabihf/release/app" "$out/app.img"
+rm -f "$out/kernel.img" "$out/loader.img"
 for file in $firmware_files; do cp "$cache/$file" "$out/"; done
 cp "$board/config.txt" "$out/"
 echo "$out"

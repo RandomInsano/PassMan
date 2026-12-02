@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Lints and builds each board crate for its own target, then boots the Pi Zero loader in QEMU with
-# the app in memory (as the GPU firmware's initramfs would put it) and checks that the loader hands
-# over and the app reaches its banner. Bash 3.2 compatible (macOS).
+# Lints and builds each board crate for its own target, then boots the Pi Zero app in QEMU on a blank
+# SD card image and checks it reaches its console, and works the console through the vault and a
+# firmware update (ci/qemu-console-test.py). Bash 3.2 compatible (macOS).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
@@ -20,8 +20,7 @@ log=$(mktemp)
 card=$(mktemp)
 tools/make-test-card.sh "$card"
 qemu-system-arm -M raspi0 -display none -serial stdio -monitor none -no-reboot \
-  -kernel "$release/loader" -device "loader,file=$release/app" \
-  -drive "if=sd,format=raw,file=$card" >"$log" 2>&1 &
+  -kernel "$release/app" -drive "if=sd,format=raw,file=$card" >"$log" 2>&1 &
 qemu=$!
 # Wait for the console's greeting (the first start makes the vault file first), at most 30 s.
 for _ in $(seq 150); do
@@ -30,21 +29,8 @@ for _ in $(seq 150); do
 done
 kill "$qemu" 2>/dev/null || true
 wait "$qemu" 2>/dev/null || true
-# The QEMU loader saves the start of the app it was given to the card, as it would one received
-# over USB: it must match the app as it sits in memory (the ELF's loadable bytes).
-saved=$(mktemp)
-flat=$(mktemp)
-config=$(mktemp)
-printf 'drive x: file="%s" partition=1\nmtools_skip_check=1\n' "$card" >"$config"
-MTOOLSRC=$config mcopy -o x:APP.IMG "$saved"
-"$(find "$(rustc --print sysroot)" -name llvm-objcopy | head -1)" -O binary "$release/app" "$flat"
-if ! head -c 65536 "$flat" | cmp -s - "$saved"; then
-  echo "QEMU boot: the APP.IMG the loader saved differs from the app" >&2
-  exit 1
-fi
-rm -f "$card" "$saved" "$flat" "$config"
-for expected in 'loader: starting the app' 'pass_man .* on Raspberry Pi Zero' 'sd: card ready' \
-  'loader: saved 65536 bytes'; do
+rm -f "$card"
+for expected in 'pass_man .* on Raspberry Pi Zero' 'sd: card ready' 'no vault yet'; do
   if ! grep -q "$expected" "$log"; then
     echo "QEMU boot: no '$expected' on UART0. Output was:" >&2
     cat "$log" >&2
@@ -54,13 +40,28 @@ for expected in 'loader: starting the app' 'pass_man .* on Raspberry Pi Zero' 's
 done
 rm -f "$log"
 
-# Make a vault on a fresh card, reboot, and open it again (ci/qemu-vault-test.py).
-card=$(mktemp)
-second_card=$(mktemp)
-tools/make-test-card.sh "$card"
-tools/make-test-card.sh "$second_card"
-python3 -I ci/qemu-vault-test.py "$release" "$card" "$second_card"
-rm -f "$card" "$second_card"
+# Work the console on fresh cards: two vaults, and an update whose APP.IMG must be the image sent.
+cards=""
+for name in vault unprotected update; do
+  card=$(mktemp)
+  tools/make-test-card.sh "$card"
+  cards="$cards $card"
+done
+flat=$(mktemp)
+"$(find "$(rustc --print sysroot)" -name llvm-objcopy | head -1)" -O binary "$release/app" "$flat"
+# shellcheck disable=SC2086 # the card paths have no spaces (mktemp)
+python3 -I ci/qemu-console-test.py "$release" "$flat" $cards
+update_card=${cards##* }
+saved=$(mktemp)
+config=$(mktemp)
+printf 'drive x: file="%s" partition=1\nmtools_skip_check=1\n' "$update_card" >"$config"
+MTOOLSRC=$config mcopy -o x:APP.IMG "$saved"
+if ! cmp -s "$saved" "$flat"; then
+  echo "QEMU update: the APP.IMG saved differs from the image sent" >&2
+  exit 1
+fi
+# shellcheck disable=SC2086
+rm -f $cards "$flat" "$saved" "$config"
 
 # Leave hardware builds (watchdog armed, USB on) as the last ones, so deploy never sends QEMU's.
 (cd boards/pi-zero && cargo build --locked --release)

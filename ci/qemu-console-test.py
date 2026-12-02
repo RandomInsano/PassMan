@@ -1,14 +1,18 @@
 """Boots the QEMU build on blank SD card images and works the console as a person would. A vault
 with a passphrase and a PIN: the first boot makes it and adds a login, the second refuses a wrong
 passphrase, opens it with the right one and finds the login. A vault with neither: it opens by
-itself on the next boot. Checks the SD driver, FAT, the vault file, the map, Argon2id and the
-sealing end to end. Usage: qemu-vault-test.py <release dir> <card image> <second card image>.
-Standard library only; run with python3 -I."""
+itself on the next boot. An update: the app image is sent over the console and saved (the caller
+compares the card's APP.IMG with it). Checks the SD driver, FAT, the vault file, the map, Argon2id,
+the sealing and the update path end to end.
+Usage: qemu-console-test.py <release dir> <flat app image> <vault card> <unprotected card>
+<update card>. Standard library only; run with python3 -I."""
 import os
 import select
+import struct
 import subprocess
 import sys
 import time
+import zlib
 
 STEP_SECONDS = 60
 
@@ -57,12 +61,21 @@ UNPROTECTED_SECOND_BOOT = [
 ]
 
 
+def update_steps(image):
+    frame = struct.pack("<4sII", b"PMLD", len(image), zlib.crc32(image)) + image
+    return [
+        ("no vault yet", "update\r"),
+        ("update: ready", frame),
+        ("update: saved", None),
+        ("starting the new firmware", None),
+    ]
+
+
 def boot(release, card, steps):
     """Runs QEMU until the steps are done; returns its output, or exits with it on failure."""
     qemu = subprocess.Popen(
         ["qemu-system-arm", "-M", "raspi0", "-display", "none", "-serial", "stdio",
-         "-monitor", "none", "-no-reboot", "-kernel", os.path.join(release, "loader"),
-         "-device", "loader,file=" + os.path.join(release, "app"),
+         "-monitor", "none", "-no-reboot", "-kernel", os.path.join(release, "app"),
          "-drive", "if=sd,format=raw,file=" + card],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     output = ""
@@ -78,7 +91,7 @@ def boot(release, card, steps):
                     output += chunk.decode(errors="replace").replace("\r", "")
             seen = output.find(expected, seen) + len(expected)
             if typed is not None:
-                qemu.stdin.write(typed.encode())
+                qemu.stdin.write(typed if isinstance(typed, bytes) else typed.encode())
                 qemu.stdin.flush()
     finally:
         qemu.kill()
@@ -87,16 +100,18 @@ def boot(release, card, steps):
 
 
 def fail(problem, output):
-    sys.stderr.write("QEMU vault test: %s. Console output was:\n%s\n" % (problem, output))
+    sys.stderr.write("QEMU console test: %s. Console output was:\n%s\n" % (problem, output))
     sys.exit(1)
 
 
 def main():
-    release, card, second_card = sys.argv[1], sys.argv[2], sys.argv[3]
+    release, flat, card, unprotected_card, update_card = sys.argv[1:6]
     boot(release, card, FIRST_BOOT)
     boot(release, card, SECOND_BOOT)
-    boot(release, second_card, UNPROTECTED_FIRST_BOOT)
-    boot(release, second_card, UNPROTECTED_SECOND_BOOT)
+    boot(release, unprotected_card, UNPROTECTED_FIRST_BOOT)
+    boot(release, unprotected_card, UNPROTECTED_SECOND_BOOT)
+    with open(flat, "rb") as image:
+        boot(release, update_card, update_steps(image.read()))
 
 
 if __name__ == "__main__":

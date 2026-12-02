@@ -10,15 +10,10 @@ test = false
 doctest = false
 bench = false
 
-# The password manager. Linked at 0x20_0000, where the loader puts it.
+# The password manager. The GPU firmware loads it from the SD card's app.img to 0x8000 and starts
+# it; it installs new builds of itself over USB.
 [[bin]]
 name = "app"
-test = false
-bench = false
-
-# Boots first (at 0x8000), takes a new app over USB, or starts the one the GPU firmware loaded.
-[[bin]]
-name = "loader"
 test = false
 bench = false
 

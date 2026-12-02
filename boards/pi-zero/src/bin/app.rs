@@ -1,4 +1,4 @@
-//! The pass_man app: the password manager itself, linked at 0x20_0000 where the loader puts it.
+//! The pass_man app: the password manager itself, linked at 0x8000 where the GPU firmware starts it.
 //!
 //! The Pirate Audio's screen shows the quick menu, worked with the hat's four buttons; a username,
 //! tab, password or text item sent from there is typed out over USB as a keyboard, one report per
@@ -6,8 +6,9 @@
 //! ([`pass_man_pi_zero::vault_session`]): the screen asks for the PIN, the console's `unlock` for
 //! the recovery passphrase, and a card without a vault waits for the console's `setup`.
 //!
-//! The console is UART0; on hardware the USB link runs beside it. `reboot` on either restarts the
-//! board into the loader, which is how `tools/deploy.sh` installs a new build.
+//! The console is UART0; on hardware the USB link runs beside it. `update` on either takes a new
+//! build of this app (`tools/deploy.sh` sends it), saves it as the SD card's `app.img`, and
+//! restarts into it; `reboot` restarts.
 #![no_std]
 #![no_main]
 
@@ -25,6 +26,7 @@ use pass_man_core::quick_menu::{
 use pass_man_core::shell::{Access, Action, Shell, Terminal};
 use pass_man_core::vault;
 use pass_man_pi_zero::console::{Console, KeySend, UartConsole};
+use pass_man_pi_zero::firmware_update::{self, APP_FILE, BACKUP_FILE, Update, UpdateState};
 use pass_man_pi_zero::log;
 use pass_man_pi_zero::pirate_audio::{self, Display, PirateAudio};
 use pass_man_pi_zero::timer::SystemTimer;
@@ -62,6 +64,8 @@ struct Board<'display> {
     /// What is being typed, if anything.
     typist: Option<Typist>,
     vault: VaultSession,
+    /// New firmware arriving over the console, if `update` was typed.
+    update: Option<Update>,
 }
 
 /// Which secret the console is changing.
@@ -110,6 +114,7 @@ extern "C" fn boot_main() -> ! {
         display,
         typist: None,
         vault,
+        update: None,
     };
     board.open_if_unprotected();
     board.show_vault_state();
@@ -320,8 +325,64 @@ impl Board<'_> {
                 });
                 self.show_vault_state();
             }
+            Action::Update => self.start_update(),
             Action::Reboot | Action::Nothing => {}
         }
+    }
+
+    /// Takes the console's next bytes as new firmware, if there is a card to save it to.
+    fn start_update(&mut self) {
+        if self.vault.card().is_none() {
+            self.finish_update("there is no SD card to save firmware to");
+            return;
+        }
+        self.update = Some(Update::start(self.timer));
+        log_line!("update: ready");
+    }
+
+    /// Installs a received image (returning [`RebootAsked::Yes`] to start it), or gives the
+    /// console back if the transfer failed or went quiet.
+    fn service_update(&mut self) -> RebootAsked {
+        let Some(state) = self.update.as_ref().map(Update::state) else {
+            return RebootAsked::No;
+        };
+        match state {
+            UpdateState::Receiving => RebootAsked::No,
+            UpdateState::Received(length) => self.install_update(length),
+            UpdateState::Failed(error) => {
+                log_line!("update: transfer failed: {error:?}");
+                self.finish_update("update failed: the transfer was damaged")
+            }
+            UpdateState::TimedOut => self.finish_update("update failed: nothing arrived for 10 s"),
+        }
+    }
+
+    fn install_update(&mut self, length: u32) -> RebootAsked {
+        self.update = None;
+        let (vault, watchdog) = (&self.vault, &mut self.watchdog);
+        let Some(card) = vault.card() else {
+            return self.finish_update("there is no SD card to save firmware to");
+        };
+        match firmware_update::install(card, length, || watchdog.feed(HANG_TIMEOUT_MICROS)) {
+            Ok(()) => {
+                log_line!(
+                    "update: saved {length} bytes to {APP_FILE} (the old one is {BACKUP_FILE}); \
+                     restarting"
+                );
+                RebootAsked::Yes
+            }
+            Err(error) => {
+                log_line!("update: not installed: {error:?}");
+                self.finish_update("update failed: not installed (see the log)")
+            }
+        }
+    }
+
+    fn finish_update(&mut self, message: &str) -> RebootAsked {
+        self.update = None;
+        log_line!("update: {message}");
+        with_shell_and_entries(|shell, _| shell.board_done(message, &mut LogTerminal));
+        RebootAsked::No
     }
 
     fn entry_saved(&mut self, id: EntryId) {
@@ -517,6 +578,9 @@ fn run(board: &mut Board<'_>, consoles: &mut impl Console) -> ! {
         board.tick_lock_wait();
         let mut reboot_asked = RebootAsked::No;
         consoles.poll(&mut |byte| {
+            if let Some(update) = board.update.as_mut() {
+                return update.take(byte);
+            }
             let action = type_into_shell(byte);
             if action == Action::Reboot {
                 reboot_asked = RebootAsked::Yes;
@@ -527,6 +591,9 @@ fn run(board: &mut Board<'_>, consoles: &mut impl Console) -> ! {
         board.service_typing(consoles);
         if reboot_asked == RebootAsked::Yes {
             reboot(board, consoles, "rebooting on request");
+        }
+        if board.service_update() == RebootAsked::Yes {
+            reboot(board, consoles, "starting the new firmware");
         }
     }
 }

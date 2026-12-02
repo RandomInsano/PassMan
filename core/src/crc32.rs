@@ -1,6 +1,6 @@
 //! CRC-32 (IEEE 802.3, the zlib and PNG checksum), for catching corrupted image transfers.
 //!
-//! Bitwise, with no table: images are small and the loader runs once per boot, so 1 KiB of
+//! Bitwise, with no table: images are small and an update is rare, so 1 KiB of
 //! table isn't worth it. This detects accidents only; it is no defence against a deliberate change.
 
 /// The reflected IEEE polynomial.

@@ -40,6 +40,7 @@ commands (N is an entry's number from list):
   passphrase    set a new recovery passphrase, or none
   setup         make the vault (once)
   unlock        open the vault with the recovery passphrase
+  update        install new firmware (tools/deploy.sh sends it)
   reboot        restart the device
 keys: backspace erases a character, ctrl-U the line, ctrl-C abandons
 ";
@@ -74,6 +75,9 @@ pub enum Action {
     NewPassphrase,
     /// Lock the vault, then call [`Shell::board_done`] and [`Shell::set_access`].
     Lock,
+    /// Take new firmware from the console's next bytes, then call [`Shell::board_done`] if it
+    /// fails (on success the device restarts).
+    Update,
 }
 
 /// What the console may do, as the vault allows; the board sets it.
@@ -509,6 +513,10 @@ impl Shell {
             ("lock", None) => {
                 self.mode = Mode::AwaitingBoard;
                 return Action::Lock;
+            }
+            ("update", None) => {
+                self.mode = Mode::AwaitingBoard;
+                return Action::Update;
             }
             ("list", None) => list(entries, terminal),
             ("add", Some("login")) => self.start_add(Kind::Login, entries, terminal),
@@ -968,10 +976,11 @@ const fn is_continuation(byte: u8) -> bool {
 /// Whether `verb` may run under `access`; if not, why.
 const fn allowed(access: Access, verb: &str) -> Result<(), &'static str> {
     match (access, verb.as_bytes()) {
-        (Access::NoVault, b"setup") | (Access::Locked, b"unlock") => Ok(()),
+        (Access::NoVault, b"setup" | b"update") | (Access::Locked, b"unlock") => Ok(()),
         (Access::NoVault, _) => Err("there is no vault yet: setup makes one"),
         (Access::Locked, _) => Err("locked: unlock, or enter the PIN on the device"),
         (Access::Open, b"setup" | b"unlock") => Err("the vault is open already"),
+        (Access::Unsaved, b"update") => Err("there is no SD card to save firmware to"),
         (Access::Unsaved, b"setup" | b"unlock" | b"lock" | b"pin" | b"passphrase") => {
             Err("there is no SD card to keep a vault on")
         }
@@ -1368,6 +1377,35 @@ mod tests {
         assert_eq!(session.actions, [Action::Lock, Action::NewPin]);
         assert_eq!(session.shell.secrets().pin, b"XYXYXYXY");
         assert!(session.type_text("").is_empty());
+    }
+
+    #[test]
+    fn update_waits_for_the_board_and_is_refused_while_locked() {
+        let mut session = Session::new();
+        session.type_text("update\r");
+        assert_eq!(session.actions, [Action::Update]);
+        assert_eq!(
+            session.type_text("PMLD..."),
+            "",
+            "the board takes the bytes"
+        );
+        session
+            .shell
+            .board_done("update failed", &mut session.screen);
+        session.shell.set_access(Access::NoVault);
+        session.type_text("update\r");
+        session
+            .shell
+            .board_done("update failed", &mut session.screen);
+        session.shell.set_access(Access::Locked);
+        assert!(session.type_text("update\r").contains("locked: unlock"));
+        session.shell.set_access(Access::Unsaved);
+        assert!(
+            session
+                .type_text("update\r")
+                .contains("no SD card to save firmware to")
+        );
+        assert_eq!(session.actions, [Action::Update, Action::Update]);
     }
 
     #[test]

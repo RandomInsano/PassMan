@@ -1,17 +1,17 @@
-"""Install a pass_man app image on the Pi Zero over USB, through its loader.
+"""Install a pass_man app image on the Pi Zero over USB, through the running app.
 
-Usage: deploy.py APP_IMAGE [--serve]
+Usage: deploy.py APP_IMAGE
 
-1. If the app is running (/dev/cu.usbmodemapp*), send it `reboot`, so the board restarts into the
-   loader.
-2. Wait for the loader (/dev/cu.usbmodemloader*), send the image (pass_man_core::image_transfer:
-   "PMLD", length, CRC-32, then the image), and print the loader's answer. If the answer is lost,
-   success is the app's port coming back.
+1. Open the app's USB serial port (/dev/cu.usbmodemapp*) with DTR raised, so it shows its log.
+2. Type `update` and wait for `update: ready` (the vault must be open, or not yet made).
+3. Send the image (pass_man_core::image_transfer: "PMLD", length, CRC-32, then the image) and wait
+   for `update: saved`: the app has written it to the SD card's app.img (the old one as app.bak).
+4. Wait for the app to restart and its port to come back.
 
-With --serve, keep going: send the image again every time the loader appears (each reboot), until
-Ctrl-C. Standard library only; macOS device names.
+Standard library only; macOS device names.
 """
 
+import fcntl
 import glob
 import os
 import select
@@ -22,14 +22,16 @@ import time
 import zlib
 
 APP_PORTS = "/dev/cu.usbmodemapp*"
-LOADER_PORTS = "/dev/cu.usbmodemloader*"
-LOADER_WAIT_SECONDS = 30.0
-REPLY_WAIT_SECONDS = 10.0
-APP_RETURN_SECONDS = 15.0
+READY_SECONDS = 10.0
+SAVED_SECONDS = 60.0
+RETURN_SECONDS = 30.0
+# TIOCMBIS on macOS: set modem lines; DTR | RTS.
+SET_MODEM_LINES = 0x8004746C
+DTR_AND_RTS = 0x006
 
 
 def open_port(path):
-    """Open a serial port raw: 8N1, no echo, modem lines ignored, blocking writes."""
+    """Open a serial port raw (8N1, no echo, modem lines ignored) and raise DTR."""
     fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
     attrs = termios.tcgetattr(fd)
     attrs[0] = 0
@@ -38,124 +40,91 @@ def open_port(path):
     attrs[3] = 0
     attrs[4] = attrs[5] = termios.B115200
     termios.tcsetattr(fd, termios.TCSANOW, attrs)
-    os.set_blocking(fd, True)
+    fcntl.ioctl(fd, SET_MODEM_LINES, struct.pack("I", DTR_AND_RTS))
     return fd
 
 
-def first_port(pattern):
-    ports = sorted(glob.glob(pattern))
+def first_port():
+    ports = sorted(glob.glob(APP_PORTS))
     return ports[0] if ports else None
 
 
-def ask_app_to_reboot():
-    port = first_port(APP_PORTS)
-    if port is None:
-        print("app: not connected; waiting for the loader (power-cycle the Pi, or wait for its reboot)")
-        return
-    try:
-        fd = open_port(port)
-        os.write(fd, b"reboot\r")
-        os.close(fd)
-        print(f"app: asked {port} to reboot")
-    except OSError as error:
-        print(f"app: could not ask {port} to reboot ({error}); waiting for the loader")
-
-
-def wait_for_loader(timeout):
-    deadline = None if timeout is None else time.monotonic() + timeout
-    while deadline is None or time.monotonic() < deadline:
-        port = first_port(LOADER_PORTS)
-        if port is not None:
-            return port
-        time.sleep(0.1)
-    return None
-
-
-def open_when_ready(port):
-    """The device node can appear a moment before it opens; retry briefly."""
-    for _ in range(20):
+def write_all(fd, data):
+    while data:
+        select.select([], [fd], [], 1.0)
         try:
-            return open_port(port)
-        except OSError:
-            time.sleep(0.1)
-    return open_port(port)
+            data = data[os.write(fd, data):]
+        except BlockingIOError:
+            pass
 
 
-def read_reply(fd):
-    """The loader's one-line answer. It leaves the bus right after answering, which can end the
-    read with an error; what arrived before that still counts."""
-    reply = b""
-    deadline = time.monotonic() + REPLY_WAIT_SECONDS
+def wait_for(fd, wanted, seconds, seen):
+    """Reads the app's log until one of `wanted` appears; returns it (or None) and the log."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        for text in wanted:
+            if text in seen:
+                return text, seen
+        if select.select([fd], [], [], 0.2)[0]:
+            try:
+                seen += os.read(fd, 4096).decode("utf-8", "replace").replace("\r", "")
+            except (BlockingIOError, OSError):
+                pass
+    return None, seen
+
+
+def send_update(port, image):
+    fd = open_port(port)
     try:
-        while b"\n" not in reply and time.monotonic() < deadline:
-            ready, _, _ = select.select([fd], [], [], 0.2)
-            if ready:
-                chunk = os.read(fd, 256)
-                if not chunk:
-                    break
-                reply += chunk
-    except OSError:
-        pass
-    return reply.decode("utf-8", "replace").strip() or "(no answer before it left the bus)"
-
-
-def send_image(port, image):
-    header = struct.pack("<4sII", b"PMLD", len(image), zlib.crc32(image))
-    fd = open_when_ready(port)
-    try:
+        time.sleep(0.5)
+        _, seen = wait_for(fd, [], 0.5, "")
+        write_all(fd, b"update\r")
+        found, seen = wait_for(fd, ["update: ready", "locked", "no SD card"], READY_SECONDS, "")
+        if found != "update: ready":
+            print("app: did not take an update; it said:\n" + seen.strip())
+            return False
         started = time.monotonic()
-        os.write(fd, header)
-        sent = 0
-        while sent < len(image):
-            sent += os.write(fd, image[sent : sent + 4096])
-        reply = read_reply(fd)
+        write_all(fd, struct.pack("<4sII", b"PMLD", len(image), zlib.crc32(image)) + image)
+        found, seen = wait_for(fd, ["update: saved", "update: failed"], SAVED_SECONDS, seen)
         elapsed = time.monotonic() - started
     finally:
         try:
             os.close(fd)
         except OSError:
             pass
-    print(f"loader: sent {len(image)} bytes to {port} in {elapsed:.1f} s; it answered: {reply}")
-    return reply == "OK"
+    if found != "update: saved":
+        print("app: the update did not install; it said:\n" + seen.strip())
+        return False
+    print(f"app: sent {len(image)} bytes to {port} in {elapsed:.1f} s; saved as app.img")
+    return True
 
 
-def wait_until_gone(port):
-    while os.path.exists(port):
+def came_back(port):
+    deadline = time.monotonic() + RETURN_SECONDS
+    while os.path.exists(port) and time.monotonic() < deadline:
         time.sleep(0.2)
-
-
-def app_came_back(loader_port):
-    """Whether the app's port reappears after the loader leaves: success even if the loader's
-    answer was lost (older loaders leave the bus as soon as they answer)."""
-    wait_until_gone(loader_port)
-    deadline = time.monotonic() + APP_RETURN_SECONDS
     while time.monotonic() < deadline:
-        port = first_port(APP_PORTS)
-        if port is not None:
-            print(f"app: running again on {port}")
+        if first_port() is not None:
+            print(f"app: running again on {first_port()}")
             return True
-        time.sleep(0.1)
-    print(f"app: did not come back within {APP_RETURN_SECONDS:.0f} s; see the serial console")
+        time.sleep(0.2)
+    print(f"app: did not come back within {RETURN_SECONDS:.0f} s; see the serial console")
     return False
 
 
 def main(arguments):
-    if not arguments or arguments[0].startswith("-"):
+    if len(arguments) != 1 or arguments[0].startswith("-"):
         print(__doc__.strip())
         return 2
     with open(arguments[0], "rb") as file:
         image = file.read()
-    serve = "--serve" in arguments[1:]
-    ask_app_to_reboot()
-    while True:
-        port = wait_for_loader(None if serve else LOADER_WAIT_SECONDS)
-        if port is None:
-            print(f"loader: did not appear within {LOADER_WAIT_SECONDS:.0f} s")
-            return 1
-        ok = send_image(port, image) or app_came_back(port)
-        if not serve:
-            return 0 if ok else 1
-        wait_until_gone(port)
+    port = first_port()
+    if port is None:
+        print("app: not connected (is the Pi's USB port, not PWR, plugged in?)")
+        return 1
+    if not send_update(port, image):
+        return 1
+    return 0 if came_back(port) else 1
 
 
 if __name__ == "__main__":

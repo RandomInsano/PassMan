@@ -59,7 +59,7 @@ impl<First: Console, Second: Console> Console for (First, Second) {
 }
 
 #[cfg(not(feature = "qemu"))]
-pub use usb::{UsbLink, UsbSerial, usb_serial};
+pub use usb::{UsbLink, UsbSerial};
 
 pub use uart::UartConsole;
 
@@ -182,15 +182,6 @@ mod usb {
     /// all keys up), so this types about 250 characters a second.
     const KEYBOARD_POLL_MS: u8 = 2;
 
-    /// What the device is besides a serial port.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum Shape {
-        /// Only the serial port: the loader.
-        SerialOnly,
-        /// The serial port and a keyboard: the app.
-        WithKeyboard,
-    }
-
     /// A USB device with one CDC-ACM serial port.
     pub struct UsbSerial<'bus> {
         /// The device, to poll.
@@ -199,41 +190,20 @@ mod usb {
         pub port: SerialPort<'bus, Dwc2Bus>,
     }
 
-    /// Describes a serial-port device to the host; it connects when first polled. macOS names it
-    /// `/dev/cu.usbmodem<serial>1`. `None` if `usb-device` rejects the description (only possible
-    /// if the constants here are wrong).
-    pub fn usb_serial<'bus>(
-        allocator: &'bus UsbBusAllocator<Dwc2Bus>,
-        product: &'static str,
-        serial: &'static str,
-    ) -> Option<UsbSerial<'bus>> {
-        let port = SerialPort::new(allocator);
-        let device = build_device(allocator, product, serial, Shape::SerialOnly)?;
-        Some(UsbSerial { device, port })
-    }
-
-    /// The device description; every class must be allocated before this.
-    #[expect(
-        clippy::large_stack_frames,
-        reason = "clippy counts each by-value step of usb-device's builder chain separately (~10 KB); \
-                  the optimised frame, inlined into the app's start_consoles, measured 2,400 bytes"
-    )]
+    /// The device description, a composite with interface associations; every class must be
+    /// allocated before this. `None` if `usb-device` rejects it (only possible if the constants
+    /// here are wrong).
     fn build_device<'bus>(
         allocator: &'bus UsbBusAllocator<Dwc2Bus>,
         product: &'static str,
         serial: &'static str,
-        shape: Shape,
     ) -> Option<UsbDevice<'bus, Dwc2Bus>> {
         let strings = StringDescriptors::default()
             .manufacturer("pass_man")
             .product(product)
             .serial_number(serial);
-        let builder = UsbDeviceBuilder::new(allocator, TEST_VID_PID);
-        let builder = match shape {
-            Shape::SerialOnly => builder.device_class(usbd_serial::USB_CLASS_CDC),
-            Shape::WithKeyboard => builder.composite_with_iads(),
-        };
-        let device = builder
+        let device = UsbDeviceBuilder::new(allocator, TEST_VID_PID)
+            .composite_with_iads()
             .strings(&[strings])
             .ok()?
             .max_packet_size_0(EP0_PACKET_BYTES)
@@ -273,7 +243,7 @@ mod usb {
 
         /// The app's serial port, as `serial`, and its keyboard: one composite device. The serial
         /// port's interfaces come first, so macOS still names the port after `serial`. `None` as
-        /// for [`usb_serial`].
+        /// for [`build_device`].
         #[expect(
             clippy::large_stack_frames,
             reason = "clippy adds up every by-value move of the classes and builder (~9 KB); the \
@@ -286,7 +256,7 @@ mod usb {
         ) -> Option<Self> {
             let port = SerialPort::new(allocator);
             let keyboard = keyboard(allocator);
-            let device = build_device(allocator, "pass_man", serial, Shape::WithKeyboard)?;
+            let device = build_device(allocator, "pass_man", serial)?;
             let usb = UsbSerial { device, port };
             let reported_state = usb.device.state();
             Some(Self {

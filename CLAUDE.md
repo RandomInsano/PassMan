@@ -12,13 +12,14 @@ library packaging.
   (an ESP32 is planned) needs only a new board crate.
 - `boards/pi-zero/`: the only code that touches the Pi. Its own target, nightly toolchain, `.cargo/config.toml`
   and lockfile, excluded from the root workspace; run cargo from inside it. A library (drivers, consoles, boot
-  code) plus two binaries: `loader` (linked at 0x8000 by `loader.x`; the GPU firmware starts it) and `app` (linked
-  at 0x20_0000 by `app.x`). Lints for all three are in its Cargo.toml `[lints]`. Keep it thin: drivers implement
+  code) plus the `app` binary (linked at 0x8000 by `app.x`; the GPU firmware loads `app.img` there and starts it).
+  Lints for both are in its Cargo.toml `[lints]`. Keep it thin: drivers implement
   `embedded-hal` traits (and `usb-device`'s `UsbBus` in `dwc2.rs`); the core decides.
-- Deploying: the SD card holds the GPU firmware, `config.txt`, `loader.img` and a fallback `app.img`
-  (`initramfs app.img 0x200000`). `tools/deploy.sh` builds, sends `reboot` to the running app's USB port, and
-  sends the new app to the loader's USB port (`pass_man_core::image_transfer`). The loader waits 5 s for an offer,
-  then starts whatever app is at 0x20_0000 if it carries the `PMAP` marker word (`boot.rs`).
+- Deploying: the SD card holds the GPU firmware, `config.txt` and `app.img` (`kernel=app.img`). `tools/deploy.sh`
+  builds, types `update` on the running app's USB port, and sends the image (`pass_man_core::image_transfer`); the
+  app checks the `PMAP` marker word (`boot.rs`), copies `APP.IMG` to `APP.BAK`, writes the new one and restarts
+  (`firmware_update.rs`). There is no loader any more (removed 2026-12-01): an app that can't boot or take an
+  update needs the card in the Mac (rename `app.bak` back to `app.img`).
 - The console is UART0 on GPIO 14/15 through a 3.3 V USB-serial adapter (`docs/serial-wiring.html`). The owner
   first chose USB CDC on the OTG port only (2026-11-30), then moved to the UART on 2026-12-01 after the Mac could
   not enumerate the Pi through any hub tried. On hardware the USB link still runs beside the UART and logs its
@@ -47,9 +48,7 @@ mechanically, add it to `clippy.toml`, the `core/src/lib.rs` lints or `ci/check-
 - **Small stack, no floats, no `std`.**
 - **`unsafe`**: forbidden in `core`. In a board crate it is denied, and allowed (`#[expect(unsafe_code, reason)]`)
   only in `mmio.rs` (volatile register access, where `Register` can only be built from the addresses there, and the
-  GPU-shared `PropertyBuffer`), `boot.rs` (the entry assembly, and the loader's `LoadRegion`: writes to and a jump
-  into RAM no Rust object owns, claimed once by the loader, which `loader.x` keeps below 0x20_0000),
-  `interrupts.rs` (the `critical-section` implementation) and each binary's `boot_main` symbol. Anywhere else,
+  GPU-shared `PropertyBuffer`), `boot.rs` (the entry assembly), `interrupts.rs` (the `critical-section` implementation) and each binary's `boot_main` symbol. Anywhere else,
   stop and ask.
 - **Readability** (`clippy.toml`): function length 30, 5 arguments, complexity 10, no `bool` parameters (use an
   enum), no `_ =>` on enums we own, no single-letter names except `i`/`j`, `#[allow]` needs a `reason`.
@@ -58,8 +57,9 @@ mechanically, add it to `clippy.toml`, the `core/src/lib.rs` lints or `ci/check-
 
 ## Judgement rules (no tool checks these)
 
-- **The loader is a back door.** It runs any image sent over USB. Before the device holds real secrets it must
-  verify a signature on the image or be left out of release builds; don't ship it as it is.
+- **`update` is a back door.** It installs any image sent over the console, and new firmware can read the vault
+  next time it is opened. The owner chose (2026-12-01) to allow it only while the vault is open or not yet made;
+  before release it must also verify a signature on the image.
 
 - **Secrets.** Treat everything off the device (serial, USB, radio) as hostile; bound every length before using it.
   Zero secret buffers when done. Compare secrets in constant time. Randomness only from `Entropy`. Don't
@@ -122,16 +122,12 @@ mechanically, add it to `clippy.toml`, the `core/src/lib.rs` lints or `ci/check-
   out `static_cell` (`portable-atomic` uses native LDREX/STREX on ARMv6 even with `critical-section`): large
   state such as the entries goes in a `static` `critical_section::Mutex<RefCell<_>>`, as in `log.rs`.
 - QEMU doesn't model GPIO pulls: every button reads pressed there.
-- `rpiboot` USB boot was tried and abandoned (2026-11-30): the boot ROM babbled through every hub tried. The
-  loader replaced it.
-- `deploy.sh` only replaces the app. A loader change reaches the Pi only by copying `loader.img` to the SD card,
-  so the loader on the card can lag the source; `deploy.py` therefore also counts the app's port coming back as
-  success, since loaders before the 200 ms linger drop off the bus before their `OK` is read.
-- `config.txt`'s `initramfs app.img 0x200000` is what lets the loader fall back: the GPU firmware loads the card's
-  `app.img` before the loader runs. Since 2026-12-01 a loader that receives an app over USB also saves it to
-  `APP.IMG` on the card (`storage::Card::replace_file`), so deploys survive a power cycle, but only once that
-  loader is on the card; older loaders leave deploys in RAM. The QEMU loader saves the first 64 KiB of the app it
-  was given, so `ci/check-boards.sh` can check the write path.
+- `rpiboot` USB boot was tried and abandoned (2026-11-30): the boot ROM babbled through every hub tried. A loader
+  took its place, and on 2026-12-01 the app's own `update` replaced the loader.
+- An update reaches the card, not RAM: the new build runs from the restart that follows. `ci/qemu-console-test.py`
+  sends an image over QEMU's serial console and `ci/check-boards.sh` checks the card's `APP.IMG` is that image.
+- A card set up before 2026-12-01 has `kernel=loader.img` and `initramfs` in `config.txt`: copy the new
+  `target/pi-zero-boot/` over it once.
 - The vault (`vault_session.rs`) runs Argon2id (`KdfCost::DEVICE`, 8 MiB, 3 passes) with the data cache off,
   at an unmeasured speed: the watchdog is stretched to 16 s around each run and the time is logged
   (`vault: ... took N ms`). Measure it on hardware before raising the cost; setup runs it twice.

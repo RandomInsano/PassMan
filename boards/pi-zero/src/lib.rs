@@ -1,5 +1,5 @@
 //! The pass_man board support for a bare-metal Raspberry Pi Zero (BCM2835) with a Pimoroni Pirate
-//! Audio hat: everything the `app` and `loader` binaries share.
+//! Audio hat: the drivers and services the `app` binary is built from.
 //!
 //! This is the only code that touches the hardware. Drivers implement `embedded-hal`, `usb-device`
 //! and the traits in `pass_man_core::platform`; the decisions live in `pass_man_core`. Lints are set
@@ -14,6 +14,7 @@ pub mod console;
 #[cfg(not(feature = "qemu"))]
 pub mod dwc2;
 pub mod emmc;
+pub mod firmware_update;
 pub mod gpio;
 pub mod interrupts;
 #[cfg(not(feature = "qemu"))]

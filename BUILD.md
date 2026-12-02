@@ -38,7 +38,7 @@ With neither, the vault opens by itself and anyone holding the card can read it.
 waits, from 2 s doubling up to an hour (a power cut restarts the wait); with a passphrase, ten wrong PINs turn
 the PIN off until `pin` sets a new one. `pin` and `passphrase` change either, or (left empty) remove it.
 
-Without USB, or to see the loader's log too, use the serial console:
+Without USB, use the serial console:
 
 Wire a 3.3 V USB-serial adapter to GPIO 14/15 and ground as `docs/serial-wiring.html` shows (pins 6, 8, 10;
 TX and RX crossed; adapter VCC unconnected), then open it with `screen /dev/cu.usbserial-* 115200`. The log
@@ -59,19 +59,16 @@ The key is the product ID, vendor ID and HID country code in decimal (0x0001, 0x
 ## Deploying over USB
 
 Once, set up the SD card: run `tools/pi-zero-image.sh` and copy everything in `target/pi-zero-boot/`
-(`bootcode.bin`, `start.elf`, `fixup.dat`, `config.txt`, `loader.img`, `app.img`) to the card's FAT partition.
-Delete any old `kernel.img` there.
+(`bootcode.bin`, `start.elf`, `fixup.dat`, `config.txt`, `app.img`) to the card's FAT partition. Delete any old
+`kernel.img` or `loader.img` there.
 
 Then, with the Pi's **USB** port (the inner one, not PWR) connected to this machine:
 
-- `tools/deploy.sh` builds the app, asks the running app to `reboot` over its USB port
-  (`/dev/cu.usbmodemapp1`), waits for the loader (`/dev/cu.usbmodemloader1`) and sends the new app. The loader
-  answers `OK` and starts it. If the app isn't reachable, power-cycle the Pi.
-- `tools/deploy.sh --serve` keeps sending the build at every reboot until Ctrl-C.
-- Only the app travels over USB. A change to the loader needs `loader.img` copied to the card again.
+- `tools/deploy.sh` builds the app and types `update` on the running app's USB port (`/dev/cu.usbmodemapp1`),
+  then sends the new image. The app saves it as the card's `app.img` (the old one as `app.bak`) and restarts
+  into it. The vault must be open, or not made yet: a locked app refuses updates.
 
-The loader waits 5 seconds for an image (30 once the host opens its port), then starts the app already in
-memory: the one sent last, or `app.img` from the card. Its log, and the app's, is on the serial console.
+If a new build can't start, put the card in the Mac and rename `app.bak` to `app.img`.
 
 `tools/pi-zero-image.sh` downloads the GPU firmware (`bootcode.bin`, `start.elf`, `fixup.dat`) from the
 `raspberrypi/firmware` release pinned in the script, and checks it against `boards/pi-zero/firmware.sha256`.

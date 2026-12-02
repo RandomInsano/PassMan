@@ -1,11 +1,10 @@
 # GPU firmware settings for pass_man. Copy the whole of target/pi-zero-boot/ to the SD card's FAT
 # boot partition once; after that tools/deploy.sh installs new apps over USB.
 #
-# The loader runs first, from 0x8000. It takes a new app over USB, or falls back to app.img, which
-# the firmware loads to 0x200000 (where the app is linked) before starting the loader.
-kernel=loader.img
+# The app runs from 0x8000, loaded from app.img; it installs new builds of itself over USB (saving
+# the one it replaces as app.bak).
+kernel=app.img
 kernel_address=0x8000
-initramfs app.img 0x200000
 # The PL011 baud divisors in src/uart.rs assume this clock.
 init_uart_clock=48000000
 # Don't patch the kernel image's first words with a boot stub or command line.

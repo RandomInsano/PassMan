@@ -11,7 +11,7 @@ Target: a bare-metal Raspberry Pi Zero / Zero W (BCM2835) with a Pimoroni Pirate
 | `debounce` | ✅ | A button's level counts once readings agree for 20 ms; one event per press. |
 | `entry_store` | ✅ | Logins (name ≤ 32 bytes, username and password ≤ 1024) and text items (multi-line, ≤ 32 KiB) packed into one fixed buffer, each record under a lasting `EntryId` and kept in id order; `encode`/`decode` give the canonical form the vault seals (`decode` rechecks every limit); refused when too long or full; replace and remove zero freed bytes; Debug never shows a secret. Made-up `EXAMPLES` for tests. |
 | `fixed_vec` | ✅ | Heap-free vector with a compile-time capacity. |
-| `image_transfer` | ✅ | The loader's protocol: `PMLD` header, length, CRC-32, image; bounded before any write. |
+| `image_transfer` | ✅ | The update protocol: `PMLD` header, length, CRC-32, image; bounded before any write. |
 | `keyboard` | ✅ | Text to USB boot-keyboard reports, US layout (printable ASCII, tab, newline as Enter): press then all-keys-up per character; a text with any other character is refused before anything is typed; stopping lets go of a held key first. |
 | `log_buffer` | ✅ | Bounded log text that waits for a console; drops and counts what doesn't fit. |
 | `platform` | 🚧 | `Clock` and `Entropy`. Remaining work: a storage trait (likely `embedded-storage`'s `NorFlash`). |
@@ -23,9 +23,9 @@ Target: a bare-metal Raspberry Pi Zero / Zero W (BCM2835) with a Pimoroni Pirate
 
 | Part | State | Notes |
 | --- | --- | --- |
-| Boot (`boot.rs`, `app.x`, `loader.x`) | ✅ | Unaligned access, I-cache, VFP, stack, `.bss`; `PMAP` marker word; `LoadRegion` and the jump to the app. Loader-to-app chain boots in QEMU. |
-| Loader (`bin/loader.rs`) | 🚧 | Takes an app over USB (`image_transfer`) and saves it to the SD card's `APP.IMG` before starting it, so deploys survive a power cycle; else starts the card's `app.img`. Works on hardware (2026-12-01; the save checked in QEMU only). Remaining work: signature check or leave out of releases; first save on hardware (copy the new `loader.img` to the card once); updating the loader itself over USB. |
-| Deploy (`tools/deploy.sh`) | ✅ | Build, `reboot` the app, send the image to the loader, confirm the app is back; `--serve` loops. Under a second on hardware. |
+| Boot (`boot.rs`, `app.x`) | ✅ | Unaligned access, I-cache, VFP, stack, `.bss`; `PMAP` marker word. The GPU firmware starts `app.img` at 0x8000 (`config.txt`). |
+| Firmware update (`firmware_update.rs`) | 🚧 | The console's `update` (only while the vault is open or not yet made) takes an image (`image_transfer`, up to 4 MiB, 10 s quiet gives up) into `.bss`, checks the `PMAP` marker, copies `APP.IMG` to `APP.BAK`, writes the new one and restarts. Checked end to end in QEMU. Remaining work: a signature check before release; first run on hardware. |
+| Deploy (`tools/deploy.sh`) | 🚧 | Build, type `update` on the app's USB port, send the image, wait for `update: saved` and the app's return. Remaining work: first run on hardware. |
 | GPIO (`gpio.rs`) | ✅ | `embedded-hal` `OutputPin`/`InputPin`, pull-ups. Untested on hardware. |
 | System timer (`timer.rs`) | ✅ | `Clock` and `embedded-hal` `DelayNs`. |
 | UART0 (`uart.rs`) | 🚧 | The console: GPIO 14/15, 115200 8N1, non-blocking transmit, receive. Remaining work: first run on hardware. |

@@ -168,6 +168,11 @@ impl VaultSession {
         }
     }
 
+    /// The SD card, if there is one.
+    pub const fn card(&self) -> Option<&Card> {
+        self.card.as_ref()
+    }
+
     /// Whether the PIN still opens the vault.
     pub fn pin_enabled(&self) -> bool {
         self.header.as_ref().is_some_and(Header::has_pin)

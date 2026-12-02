@@ -1,4 +1,4 @@
-//! Receiving a firmware image over a byte stream, as the loader does over USB.
+//! Receiving a firmware image over a byte stream, as the app's `update` does over its console.
 //!
 //! The sender writes a 12-byte header, then the image:
 //!

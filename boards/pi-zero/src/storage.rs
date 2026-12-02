@@ -1,6 +1,6 @@
 //! The SD card's files: `embedded-sdmmc`'s FAT volume manager over [`crate::emmc::SdCard`].
 //!
-//! The boot partition (the card's first, FAT) holds the GPU firmware, the loader and `app.img`;
+//! The boot partition (the card's first, FAT) holds the GPU firmware, `config.txt` and `app.img`;
 //! pass_man keeps its own files beside them.
 
 use core::ops::ControlFlow;
@@ -100,6 +100,35 @@ impl Card {
                 Err(error.into())
             }
         }
+    }
+
+    /// Copies the top directory's file `from` over `to`; `false` if there is no `from`. `tick` is
+    /// called between blocks.
+    ///
+    /// # Errors
+    /// [`StorageError`] if either file can't be read or written.
+    pub fn copy_file(
+        &self,
+        from: &str,
+        to: &str,
+        mut tick: impl FnMut(),
+    ) -> Result<bool, StorageError> {
+        let source = match self.open_file(from) {
+            Ok(source) => source,
+            Err(StorageError::Files(embedded_sdmmc::Error::NotFound)) => return Ok(false),
+            Err(other) => return Err(other),
+        };
+        let mut failure = None;
+        let copied = self.replace_file(to, source.length(), |offset, block| {
+            if let Err(error) = source.read_at(offset, block) {
+                failure.get_or_insert(error);
+            }
+            tick();
+        });
+        let closed = source.close();
+        copied?;
+        closed?;
+        failure.map_or(Ok(true), Err)
     }
 
     /// Makes `name` in the top directory a file of `length` bytes, which `supply` provides a block
