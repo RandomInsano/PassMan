@@ -68,6 +68,13 @@ struct Board<'display> {
     vault: VaultSession,
 }
 
+/// Which secret the console is changing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Secret {
+    Pin,
+    Passphrase,
+}
+
 /// Whether the console asked for a reboot this pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RebootAsked {
@@ -110,6 +117,7 @@ extern "C" fn boot_main() -> ! {
         typist: None,
         vault,
     };
+    board.open_if_unprotected();
     board.show_vault_state();
     start_shell();
     start_consoles(&mut board, uart)
@@ -233,14 +241,42 @@ impl Board<'_> {
         let (gate, access) = match self.vault.state() {
             State::NoCard => (Gate::Open, Access::Unsaved),
             State::NoVault => (Gate::NeedsSetup, Access::NoVault),
-            State::Locked if self.vault.pin_enabled() => {
-                (Gate::Locked(LockNote::Ready), Access::Locked)
-            }
-            State::Locked => (Gate::Locked(LockNote::PinOff), Access::Locked),
+            State::Locked => (Gate::Locked(self.lock_note()), Access::Locked),
             State::Open => (Gate::Open, Access::Open),
         };
         with_shell_and_entries(|shell, _| shell.set_access(access));
         self.set_gate(gate);
+    }
+
+    /// What the lock screen should say when nothing else happened: no PIN, a wait, or ready.
+    fn lock_note(&self) -> LockNote {
+        if !self.vault.pin_enabled() {
+            return LockNote::PinOff;
+        }
+        match self.vault.pin_wait_seconds() {
+            0 => LockNote::Ready,
+            seconds => LockNote::Wait { seconds },
+        }
+    }
+
+    /// Counts a PIN wait down on the screen, once a second, until the PIN pad is back.
+    fn tick_lock_wait(&mut self) {
+        if let Gate::Locked(LockNote::Wait { seconds }) = self.menu.gate()
+            && self.vault.pin_wait_seconds() != seconds
+        {
+            let note = self.lock_note();
+            self.set_gate(Gate::Locked(note));
+        }
+    }
+
+    /// Opens a vault that has no secret to wait for.
+    fn open_if_unprotected(&mut self) {
+        let vault = &mut self.vault;
+        match with_entries(|entries| vault.open_unprotected(entries)).flatten() {
+            Some(Ok(count)) => log_line!("vault: opened (it has no secret); {count} entries"),
+            Some(Err(error)) => log_line!("vault: not opened: {error:?}"),
+            None => {}
+        }
     }
 
     fn set_gate(&mut self, gate: Gate) {
@@ -260,7 +296,11 @@ impl Board<'_> {
                 log_line!("vault: opened with the PIN; {count} entries");
                 return self.show_vault_state();
             }
-            Some(PinOutcome::Wrong { tries_left }) => LockNote::WrongPin { tries_left },
+            Some(PinOutcome::Wrong { tries_left }) => match self.vault.pin_wait_seconds() {
+                0 => LockNote::WrongPin { tries_left },
+                seconds => LockNote::Wait { seconds },
+            },
+            Some(PinOutcome::Wait { seconds }) => LockNote::Wait { seconds },
             Some(PinOutcome::Off) => LockNote::PinOff,
             Some(PinOutcome::Failed(error)) => {
                 log_line!("vault: PIN not checked: {error:?}");
@@ -278,7 +318,8 @@ impl Board<'_> {
             Action::Removed(id) => self.entry_removed(id),
             Action::Setup => self.setup(),
             Action::Unlock => self.unlock_with_passphrase(),
-            Action::NewPin => self.new_pin(),
+            Action::NewPin => self.new_secret(Secret::Pin),
+            Action::NewPassphrase => self.new_secret(Secret::Passphrase),
             Action::Lock => {
                 let vault = &mut self.vault;
                 with_shell_and_entries(|shell, entries| {
@@ -336,6 +377,9 @@ impl Board<'_> {
                     "unlocked"
                 }
                 Err(SessionError::Vault(vault::Error::WrongSecret)) => "wrong passphrase",
+                Err(SessionError::Vault(vault::Error::NoPassphrase)) => {
+                    "this vault has no passphrase: use the PIN on the device"
+                }
                 Err(error) => {
                     log_line!("vault: not opened: {error:?}");
                     "not unlocked (see the log)"
@@ -346,14 +390,23 @@ impl Board<'_> {
         self.show_vault_state();
     }
 
-    fn new_pin(&mut self) {
+    /// Seals the secret typed for `pin` or `passphrase` (none if empty) into the vault.
+    fn new_secret(&mut self, secret: Secret) {
         let (vault, watchdog) = (&mut self.vault, &mut self.watchdog);
         with_shell_and_entries(|shell, _| {
-            let message = match vault.set_pin(shell.secrets().pin, watchdog) {
-                Ok(()) => "the new PIN is set",
-                Err(error) => {
-                    log_line!("vault: PIN not set: {error:?}");
-                    "the PIN was not set (see the log)"
+            let typed = shell.secrets();
+            let set = match secret {
+                Secret::Pin => vault.set_pin(typed.pin, watchdog),
+                Secret::Passphrase => vault.set_passphrase(typed.passphrase, watchdog),
+            };
+            let message = match (set, vault.is_unprotected()) {
+                (Ok(()), true) => {
+                    "done: with no PIN and no passphrase the vault now opens by itself"
+                }
+                (Ok(()), false) => "done",
+                (Err(error), _) => {
+                    log_line!("vault: not changed: {error:?}");
+                    "not changed (see the log)"
                 }
             };
             shell.board_done(message, &mut LogTerminal);
@@ -471,6 +524,7 @@ fn run(board: &mut Board<'_>, consoles: &mut impl Console) -> ! {
     loop {
         board.watchdog.feed(HANG_TIMEOUT_MICROS);
         board.service_hat();
+        board.tick_lock_wait();
         board.lights.poll(&board.timer);
         let mut reboot_asked = RebootAsked::No;
         consoles.poll(&mut |byte| {

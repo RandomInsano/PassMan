@@ -43,6 +43,8 @@ const ROWS_BOTTOM: i32 = ROWS_TOP + 9 * ROW_HEIGHT;
 const BOTTOM_HINTS_TOP: i32 = SCREEN_PIXELS - HINTS_HEIGHT;
 /// Space between the screen's edge and the corner hints.
 const MARGIN: i32 = 2;
+/// Bytes of a run-time note: "next try in 3600 s" and some to spare.
+const NOTE_BYTES: usize = 24;
 /// How much of a PIN is pressed, by number of presses.
 const PIN_PROGRESS: [&str; PIN_LENGTH + 1] = [
     "_ _ _ _ _ _ _ _",
@@ -123,12 +125,18 @@ pub enum Gate {
 pub enum LockNote {
     /// Nothing: waiting for the PIN.
     Ready,
-    /// The last PIN was wrong; this many tries remain.
+    /// The last PIN was wrong.
     WrongPin {
-        /// Tries before the PIN turns off.
-        tries_left: u8,
+        /// Tries before the PIN turns off; `None` when it can't (no passphrase to fall back on).
+        tries_left: Option<u8>,
     },
-    /// Too many wrong PINs: only the console's passphrase opens the vault now. Keys do nothing.
+    /// Wrong PINs cost a wait: this many seconds remain. Keys do nothing.
+    Wait {
+        /// Seconds until the next try.
+        seconds: u32,
+    },
+    /// The vault has no PIN (or too many wrong ones turned it off): only the console's passphrase
+    /// opens it. Keys do nothing.
     PinOff,
     /// A PIN is being checked. Keys do nothing.
     Checking,
@@ -206,6 +214,15 @@ pub struct QuickMenu {
     activity: Activity,
     gate: Gate,
     pin_pad: PinPad,
+    /// The lock screen's note when it has a number in it.
+    note: NoteText,
+}
+
+/// A short line of text made at run time.
+#[derive(Debug)]
+struct NoteText {
+    bytes: [u8; NOTE_BYTES],
+    length: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -288,6 +305,13 @@ struct Span {
     end: usize,
 }
 
+/// Where a lock-screen note's text comes from when it isn't fixed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoteSource {
+    /// The menu's [`NoteText`].
+    Made,
+}
+
 /// Splits one line into rows of at most [`COLUMNS`] characters; an empty line is one empty row.
 struct Wrapped<'text> {
     /// What is left to split; `None` once done.
@@ -340,7 +364,13 @@ impl QuickMenu {
             activity: Activity::Idle,
             gate: Gate::Open,
             pin_pad: PinPad::EMPTY,
+            note: NoteText::EMPTY,
         }
+    }
+
+    /// What the menu may show now.
+    pub const fn gate(&self) -> Gate {
+        self.gate
     }
 
     /// Back to the home screen, keeping the gate: for when the entries changed under the menu.
@@ -357,7 +387,12 @@ impl QuickMenu {
         if gate == self.gate {
             return Redraw::NotNeeded;
         }
-        self.pin_pad.clear();
+        if let Gate::Locked(LockNote::Wait { seconds }) = gate {
+            self.note.set_wait(seconds);
+        }
+        if !matches!(self.gate, Gate::Locked(LockNote::Wait { .. })) || gate == Gate::Open {
+            self.pin_pad.clear();
+        }
         if gate == Gate::Open {
             self.section = Kind::Login;
             self.selected = 0;
@@ -407,7 +442,9 @@ impl QuickMenu {
     /// On the lock screen: each key adds its letter; the last press hands the PIN over.
     fn press_pin(&mut self, key: Key, note: LockNote) -> Response {
         match note {
-            LockNote::PinOff | LockNote::Checking => return Response::Unchanged,
+            LockNote::PinOff | LockNote::Checking | LockNote::Wait { .. } => {
+                return Response::Unchanged;
+            }
             LockNote::Ready | LockNote::WrongPin { .. } => {}
         }
         let Some(&symbol) = PIN_SYMBOLS.get(key.position()) else {
@@ -517,12 +554,12 @@ impl QuickMenu {
     }
 
     fn screen<'store, const BYTES: usize>(
-        &self,
+        &'store self,
         entries: &'store EntryStore<BYTES>,
     ) -> Screen<'store> {
         match self.gate {
             Gate::NeedsSetup => return setup_screen(),
-            Gate::Locked(note) => return lock_screen(note, self.pin_pad.count),
+            Gate::Locked(note) => return lock_screen(note, self.pin_pad.count, self.note.as_str()),
             Gate::Open => {}
         }
         match (self.view, self.entry(entries)) {
@@ -932,6 +969,37 @@ impl Fill {
     }
 }
 
+impl NoteText {
+    const EMPTY: Self = Self {
+        bytes: [0; NOTE_BYTES],
+        length: 0,
+    };
+
+    /// Says how long until the next PIN may be tried.
+    fn set_wait(&mut self, seconds: u32) {
+        self.length = 0;
+        let _ = core::fmt::Write::write_fmt(self, format_args!("next try in {seconds} s"));
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(self.bytes.get(..self.length).unwrap_or_default()).unwrap_or_default()
+    }
+}
+
+/// Keeps what fits; a longer note is cut (it is only ever a few words with a number).
+impl core::fmt::Write for NoteText {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        for &byte in text.as_bytes() {
+            let Some(slot) = self.bytes.get_mut(self.length) else {
+                return Err(core::fmt::Error);
+            };
+            *slot = byte;
+            self.length = self.length.saturating_add(1);
+        }
+        Ok(())
+    }
+}
+
 impl<'text> Wrapped<'text> {
     const fn new(line: &'text str) -> Self {
         Self { rest: Some(line) }
@@ -1058,8 +1126,8 @@ fn setup_screen() -> Screen<'static> {
     }
 }
 
-/// The lock screen: how much of the PIN is pressed, and `note`.
-fn lock_screen(note: LockNote, presses: usize) -> Screen<'static> {
+/// The lock screen: how much of the PIN is pressed, and `note` (with `note_text` for a wait).
+fn lock_screen<'text>(note: LockNote, presses: usize, note_text: &'text str) -> Screen<'text> {
     let mut rows = FixedVec::new();
     let progress = PIN_PROGRESS.get(presses).copied().unwrap_or_default();
     let fixed = [
@@ -1071,12 +1139,19 @@ fn lock_screen(note: LockNote, presses: usize) -> Screen<'static> {
     for row in fixed {
         let _ = rows.try_push(row);
     }
-    for &line in lock_note_lines(note) {
-        let _ = rows.try_push(Row::label(line));
+    match lock_note_lines(note) {
+        Ok(lines) => {
+            for &line in lines {
+                let _ = rows.try_push(Row::label(line));
+            }
+        }
+        Err(NoteSource::Made) => {
+            let _ = rows.try_push(Row::label(note_text));
+        }
     }
     let hints = match note {
         LockNote::Ready | LockNote::WrongPin { .. } => Hints::PIN,
-        LockNote::PinOff | LockNote::Checking => Hints::NONE,
+        LockNote::PinOff | LockNote::Checking | LockNote::Wait { .. } => Hints::NONE,
     };
     Screen {
         title: "pass_man",
@@ -1085,22 +1160,19 @@ fn lock_screen(note: LockNote, presses: usize) -> Screen<'static> {
     }
 }
 
-/// What the lock screen says under the PIN.
-fn lock_note_lines(note: LockNote) -> &'static [&'static str] {
+/// What the lock screen says under the PIN: fixed lines, or one made at run time.
+fn lock_note_lines(note: LockNote) -> Result<&'static [&'static str], NoteSource> {
     match note {
-        LockNote::Ready => &[],
-        LockNote::WrongPin { tries_left } => {
-            let line = TRIES_LEFT
-                .get(usize::from(tries_left))
-                .unwrap_or(&"wrong PIN");
-            core::slice::from_ref(line)
-        }
-        LockNote::PinOff => &[
-            "PIN turned off:",
-            "unlock on the console",
-            "with the passphrase",
-        ],
-        LockNote::Checking => &["checking..."],
+        LockNote::Ready => Ok(&[]),
+        LockNote::WrongPin {
+            tries_left: Some(tries_left),
+        } => Ok(TRIES_LEFT
+            .get(usize::from(tries_left))
+            .map_or(&["wrong PIN"], core::slice::from_ref)),
+        LockNote::WrongPin { tries_left: None } => Ok(&["wrong PIN"]),
+        LockNote::Wait { .. } => Err(NoteSource::Made),
+        LockNote::PinOff => Ok(&["no PIN: unlock on the", "console with the", "passphrase"]),
+        LockNote::Checking => Ok(&["checking..."]),
     }
 }
 
@@ -1476,7 +1548,9 @@ mod tests {
     fn the_lock_screen_shows_no_entries_and_says_what_happened() {
         let store = examples();
         let mut menu = QuickMenu::new();
-        menu.set_gate(Gate::Locked(LockNote::WrongPin { tries_left: 3 }));
+        menu.set_gate(Gate::Locked(LockNote::WrongPin {
+            tries_left: Some(3),
+        }));
         let rows = row_texts(&menu.screen(&store));
         assert!(rows.contains(&String::from("wrong PIN: 3 tries left")));
         assert!(!rows.iter().any(|row| row.contains("Example")));
@@ -1486,6 +1560,20 @@ mod tests {
         menu.set_gate(Gate::NeedsSetup);
         assert!(row_texts(&menu.screen(&store)).contains(&String::from("type setup")));
         assert_eq!(TRIES_LEFT.len(), usize::from(MAX_PIN_FAILURES));
+    }
+
+    #[test]
+    fn a_wait_shows_its_seconds_and_keys_do_nothing_until_it_ends() {
+        let store = examples();
+        let mut menu = QuickMenu::new();
+        menu.set_gate(Gate::Locked(LockNote::Wait { seconds: 37 }));
+        assert!(row_texts(&menu.screen(&store)).contains(&String::from("next try in 37 s")));
+        assert_eq!(menu.press(Key::Up, &store), Response::Unchanged);
+        menu.set_gate(Gate::Locked(LockNote::Wait { seconds: 3600 }));
+        assert!(row_texts(&menu.screen(&store)).contains(&String::from("next try in 3600 s")));
+        menu.set_gate(Gate::Locked(LockNote::WrongPin { tries_left: None }));
+        assert!(row_texts(&menu.screen(&store)).contains(&String::from("wrong PIN")));
+        assert_eq!(menu.press(Key::Up, &store), Response::Redraw);
     }
 
     #[test]

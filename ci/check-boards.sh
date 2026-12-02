@@ -56,9 +56,11 @@ rm -f "$log"
 
 # Make a vault on a fresh card, reboot, and open it again (ci/qemu-vault-test.py).
 card=$(mktemp)
+second_card=$(mktemp)
 tools/make-test-card.sh "$card"
-python3 -I ci/qemu-vault-test.py "$release" "$card"
-rm -f "$card"
+tools/make-test-card.sh "$second_card"
+python3 -I ci/qemu-vault-test.py "$release" "$card" "$second_card"
+rm -f "$card" "$second_card"
 
 # Leave hardware builds (watchdog armed, USB on) as the last ones, so deploy never sends QEMU's.
 (cd boards/pi-zero && cargo build --locked --release)

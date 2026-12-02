@@ -2,11 +2,13 @@
 //!
 //! A random 256-bit vault key seals every entry with XChaCha20-Poly1305: a fresh random 192-bit
 //! nonce each time, and the entry's id in the authenticated data, so a sealed entry can't be passed
-//! off as another. The vault key is kept twice in the [`Header`], each copy sealed under a key that
-//! Argon2id derives from a secret: the recovery passphrase, and the PIN pressed on the device's
-//! buttons. The PIN's copy can be dropped (after too many wrong PINs, see [`MAX_PIN_FAILURES`]),
-//! leaving only the passphrase. Keys derived from secrets are zeroed once used; [`Key`] zeroes
-//! itself when dropped.
+//! off as another. The vault key is kept in the [`Header`] once for each secret the owner chose,
+//! sealed under a key that Argon2id derives from it: the recovery passphrase, the PIN pressed on the
+//! device's buttons, both, or neither. With neither, the header holds the key in the clear and the
+//! vault opens by itself: the encryption then only keeps entries from being read as plain text.
+//! Wrong PINs cost a growing wait ([`pin_wait_micros`]); with a passphrase to fall back on, the
+//! PIN's copy is dropped after [`MAX_PIN_FAILURES`]. Keys derived from secrets are zeroed once used;
+//! [`Key`] zeroes itself when dropped.
 //!
 //! A PIN has few possible values, so its strength rests on the attempt limit, which only holds
 //! while the card stays in the device: someone with a copy of the card can try PINs offline at the
@@ -26,9 +28,14 @@ use crate::platform::{Entropy, NoEntropy};
 pub const HEADER_ID: u32 = 0;
 /// The record counting wrong PINs since the last right one.
 pub const PIN_FAILURES_ID: u32 = 1;
-/// Wrong PINs in a row after which the PIN no longer opens the vault.
+/// Wrong PINs in a row after which the PIN no longer opens a vault that has a passphrase to fall
+/// back on. A vault with only a PIN keeps it, behind [`pin_wait_micros`].
 pub const MAX_PIN_FAILURES: u8 = 10;
-/// The shortest passphrase [`create`] and [`Header::with_new_passphrase`] accept.
+/// Wrong PINs in a row that cost no wait.
+pub const FREE_PIN_TRIES: u8 = 2;
+const FIRST_PIN_WAIT_MICROS: u64 = 2_000_000;
+const LONGEST_PIN_WAIT_MICROS: u64 = 3_600_000_000;
+/// The shortest passphrase [`create`] and [`Header::with_passphrase`] accept.
 pub const MIN_PASSPHRASE_BYTES: usize = 12;
 /// Presses in a PIN.
 pub const PIN_LENGTH: usize = 8;
@@ -44,9 +51,10 @@ const SALT_BYTES: usize = 16;
 const WRAPPED_BYTES: usize = NONCE_BYTES + KEY_BYTES + TAG_BYTES;
 /// A key slot: salt, then the sealed vault key.
 const SLOT_BYTES: usize = SALT_BYTES + WRAPPED_BYTES;
-const FORMAT_VERSION: u8 = 1;
-/// Bytes of an encoded [`Header`]: version, memory, iterations, PIN-slot flag, two slots.
-pub const HEADER_BYTES: usize = 1 + 4 + 4 + 1 + 2 * SLOT_BYTES;
+const FORMAT_VERSION: u8 = 2;
+/// Bytes of an encoded [`Header`]: version, memory, iterations, which secrets there are, two
+/// slots, and the key for a vault with neither.
+pub const HEADER_BYTES: usize = 1 + 4 + 4 + 1 + 2 * SLOT_BYTES + KEY_BYTES;
 /// What sealing adds to an encoded entry: the nonce in front, the tag behind.
 pub const SEAL_OVERHEAD: usize = NONCE_BYTES + TAG_BYTES;
 /// The longest sealed entry.
@@ -68,12 +76,15 @@ pub struct KdfCost {
 /// The key every entry is sealed with. Zeroed when dropped.
 pub struct Key([u8; KEY_BYTES]);
 
-/// The vault's description: the Argon2id cost and the key slots.
+/// The vault's description: the Argon2id cost and the key slots. With neither secret set, the key
+/// itself is kept in it, unprotected.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Header {
     cost: KdfCost,
-    passphrase: Slot,
+    passphrase: Option<Slot>,
     pin: Option<Slot>,
+    /// The vault key in the clear: present exactly when neither secret is.
+    unprotected: Option<[u8; KEY_BYTES]>,
 }
 
 /// One sealed copy of the vault key, and the salt its sealing key was derived with.
@@ -101,8 +112,12 @@ enum Secret {
 pub enum Error {
     /// The passphrase or PIN is wrong (or the slot was tampered with: the two can't be told apart).
     WrongSecret,
-    /// The PIN no longer opens the vault; use the passphrase.
+    /// The vault has no PIN (never set, removed, or turned off after wrong ones).
     PinDisabled,
+    /// The vault has no passphrase.
+    NoPassphrase,
+    /// Dropping the PIN would leave no secret, which needs the open key ([`Header::with_pin`]).
+    LastSecret,
     /// The passphrase is shorter than [`MIN_PASSPHRASE_BYTES`].
     PassphraseTooShort,
     /// The PIN is empty.
@@ -128,44 +143,56 @@ impl KdfCost {
     };
 }
 
-/// Makes a vault: a fresh vault key, sealed under `passphrase` and under `pin`.
+/// Makes a vault: a fresh vault key, sealed under each secret given. With neither, the vault opens
+/// without one: its key is kept in the header in the clear.
 ///
 /// # Errors
-/// [`Error::PassphraseTooShort`], [`Error::EmptyPin`], or [`Error::BadCost`] if
-/// `memory` holds fewer blocks than `cost` asks for.
+/// [`Error::PassphraseTooShort`], [`Error::EmptyPin`], [`Error::NoEntropy`], or
+/// [`Error::BadCost`] if `memory` holds fewer blocks than `cost` asks for.
 pub fn create(
-    passphrase: &[u8],
-    pin: &[u8],
+    passphrase: Option<&[u8]>,
+    pin: Option<&[u8]>,
     cost: KdfCost,
     entropy: &mut impl Entropy,
     memory: &mut [Block],
 ) -> Result<(Header, Key), Error> {
-    check_passphrase(passphrase)?;
     let mut key = Key([0; KEY_BYTES]);
     entropy.fill(&mut key.0)?;
-    let kdf = Kdf { cost, memory };
-    let passphrase_slot = Slot::seal(&key, Secret::Passphrase, passphrase, kdf, entropy)?;
     let header = Header {
         cost,
-        passphrase: passphrase_slot,
+        passphrase: None,
         pin: None,
+        unprotected: Some(key.0),
     }
-    .with_new_pin(&key, pin, entropy, memory)?;
+    .with_passphrase(&key, passphrase, entropy, memory)?
+    .with_pin(&key, pin, entropy, memory)?;
     Ok((header, key))
+}
+
+/// How long to wait before the next PIN after `failures` wrong ones in a row: nothing after the
+/// first [`FREE_PIN_TRIES`], then 2 s, doubling with each further wrong PIN, up to an hour.
+pub fn pin_wait_micros(failures: u8) -> u64 {
+    let Some(extra) = failures.checked_sub(FREE_PIN_TRIES) else {
+        return 0;
+    };
+    let doubling = 1_u64.checked_shl(u32::from(extra)).unwrap_or(u64::MAX);
+    FIRST_PIN_WAIT_MICROS
+        .saturating_mul(doubling)
+        .min(LONGEST_PIN_WAIT_MICROS)
 }
 
 impl Header {
     /// Opens the vault with the recovery passphrase.
     ///
     /// # Errors
-    /// [`Error::WrongSecret`], or [`Error::BadCost`] if `memory` is too small.
+    /// [`Error::NoPassphrase`], [`Error::WrongSecret`], or [`Error::BadCost`].
     pub fn unlock_with_passphrase(
         &self,
         passphrase: &[u8],
         memory: &mut [Block],
     ) -> Result<Key, Error> {
-        self.passphrase
-            .open(Secret::Passphrase, passphrase, self.kdf(memory))
+        let slot = self.passphrase.as_ref().ok_or(Error::NoPassphrase)?;
+        slot.open(Secret::Passphrase, passphrase, self.kdf(memory))
     }
 
     /// Opens the vault with the PIN. The caller has already recorded this attempt as a failure,
@@ -178,64 +205,96 @@ impl Header {
         slot.open(Secret::Pin, pin, self.kdf(memory))
     }
 
-    /// Whether the PIN still opens the vault.
+    /// The key of a vault with neither secret; `None` if it has one.
+    pub fn unlock_unprotected(&self) -> Option<Key> {
+        self.unprotected.map(Key)
+    }
+
+    /// Whether the PIN opens the vault.
     pub fn has_pin(&self) -> bool {
         self.pin.is_some()
     }
 
-    /// The header with the PIN's copy of the key dropped.
-    #[must_use]
-    pub fn without_pin(&self) -> Self {
-        Self {
-            pin: None,
-            ..self.clone()
-        }
+    /// Whether the passphrase opens the vault.
+    pub fn has_passphrase(&self) -> bool {
+        self.passphrase.is_some()
     }
 
-    /// The header with the key (open, so the caller knows it) sealed under a new PIN.
+    /// The header with the PIN's copy of the key dropped, for after too many wrong PINs.
     ///
     /// # Errors
-    /// [`Error::EmptyPin`] or [`Error::BadCost`].
-    pub fn with_new_pin(
+    /// [`Error::LastSecret`] if there is no passphrase to fall back on.
+    pub fn without_pin(&self) -> Result<Self, Error> {
+        if self.passphrase.is_none() {
+            return Err(Error::LastSecret);
+        }
+        let mut header = self.clone();
+        header.pin = None;
+        Ok(header)
+    }
+
+    /// The header with the key (open, so the caller knows it) sealed under `pin`, or with no PIN
+    /// for `None`.
+    ///
+    /// # Errors
+    /// [`Error::EmptyPin`], [`Error::NoEntropy`] or [`Error::BadCost`].
+    pub fn with_pin(
         &self,
         key: &Key,
-        pin: &[u8],
+        pin: Option<&[u8]>,
         entropy: &mut impl Entropy,
         memory: &mut [Block],
     ) -> Result<Self, Error> {
-        if pin.is_empty() {
-            return Err(Error::EmptyPin);
-        }
-        let slot = Slot::seal(key, Secret::Pin, pin, self.kdf(memory), entropy)?;
-        Ok(Self {
-            pin: Some(slot),
-            ..self.clone()
-        })
+        let slot = match pin {
+            Some([]) => return Err(Error::EmptyPin),
+            Some(pin) => Some(Slot::seal(
+                key,
+                Secret::Pin,
+                pin,
+                self.kdf(memory),
+                entropy,
+            )?),
+            None => None,
+        };
+        let mut header = self.clone();
+        header.pin = slot;
+        Ok(header.keeping_key_when_unprotected(key))
     }
 
-    /// The header with the key sealed under a new recovery passphrase.
+    /// The header with the key sealed under `passphrase`, or with no passphrase for `None`.
     ///
     /// # Errors
-    /// [`Error::PassphraseTooShort`] or [`Error::BadCost`].
-    pub fn with_new_passphrase(
+    /// [`Error::PassphraseTooShort`], [`Error::NoEntropy`] or [`Error::BadCost`].
+    pub fn with_passphrase(
         &self,
         key: &Key,
-        passphrase: &[u8],
+        passphrase: Option<&[u8]>,
         entropy: &mut impl Entropy,
         memory: &mut [Block],
     ) -> Result<Self, Error> {
-        check_passphrase(passphrase)?;
-        let slot = Slot::seal(
-            key,
-            Secret::Passphrase,
-            passphrase,
-            self.kdf(memory),
-            entropy,
-        )?;
-        Ok(Self {
-            passphrase: slot,
-            ..self.clone()
-        })
+        let slot = match passphrase {
+            Some(passphrase) => {
+                check_passphrase(passphrase)?;
+                let kdf = self.kdf(memory);
+                Some(Slot::seal(
+                    key,
+                    Secret::Passphrase,
+                    passphrase,
+                    kdf,
+                    entropy,
+                )?)
+            }
+            None => None,
+        };
+        let mut header = self.clone();
+        header.passphrase = slot;
+        Ok(header.keeping_key_when_unprotected(key))
+    }
+
+    /// Keeps the key in the clear exactly when no secret protects it.
+    fn keeping_key_when_unprotected(mut self, key: &Key) -> Self {
+        self.unprotected = (self.passphrase.is_none() && self.pin.is_none()).then_some(key.0);
+        self
     }
 
     fn kdf<'memory>(&self, memory: &'memory mut [Block]) -> Kdf<'memory> {
@@ -248,20 +307,18 @@ impl Header {
     /// The header's stored form.
     pub fn encode(&self) -> [u8; HEADER_BYTES] {
         let mut out = [0_u8; HEADER_BYTES];
-        let empty = Slot {
-            salt: [0; SALT_BYTES],
-            wrapped: [0; WRAPPED_BYTES],
-        };
-        let pins = [u8::from(self.pin.is_some())];
-        let pieces: [&[u8]; 8] = [
+        let flags = [u8::from(self.passphrase.is_some()) | (u8::from(self.pin.is_some()) << 1)];
+        let passphrase = Slot::bytes(self.passphrase.as_ref());
+        let pin = Slot::bytes(self.pin.as_ref());
+        let unprotected = self.unprotected.unwrap_or([0; KEY_BYTES]);
+        let pieces: [&[u8]; 7] = [
             &[FORMAT_VERSION],
             &self.cost.memory_kib.to_le_bytes(),
             &self.cost.iterations.to_le_bytes(),
-            &pins,
-            &self.passphrase.salt,
-            &self.passphrase.wrapped,
-            &self.pin.as_ref().unwrap_or(&empty).salt,
-            &self.pin.as_ref().unwrap_or(&empty).wrapped,
+            &flags,
+            &passphrase,
+            &pin,
+            &unprotected,
         ];
         copy_pieces(&mut out, &pieces);
         out
@@ -276,12 +333,15 @@ impl Header {
         let (&[version], rest) = bytes.split_first_chunk::<1>().ok_or(Error::Corrupt)?;
         let (memory, rest) = rest.split_first_chunk::<4>().ok_or(Error::Corrupt)?;
         let (iterations, rest) = rest.split_first_chunk::<4>().ok_or(Error::Corrupt)?;
-        let (&[has_pin], rest) = rest.split_first_chunk::<1>().ok_or(Error::Corrupt)?;
+        let (&[flags], rest) = rest.split_first_chunk::<1>().ok_or(Error::Corrupt)?;
         let (passphrase, rest) = Slot::decode(rest)?;
-        let (pin, _) = Slot::decode(rest)?;
-        let pin = match (version, has_pin) {
-            (FORMAT_VERSION, 0) => None,
-            (FORMAT_VERSION, 1) => Some(pin),
+        let (pin, rest) = Slot::decode(rest)?;
+        let unprotected = rest.first_chunk::<KEY_BYTES>().ok_or(Error::Corrupt)?;
+        let (passphrase, pin, unprotected) = match (version, flags) {
+            (FORMAT_VERSION, 0b00) => (None, None, Some(*unprotected)),
+            (FORMAT_VERSION, 0b01) => (Some(passphrase), None, None),
+            (FORMAT_VERSION, 0b10) => (None, Some(pin), None),
+            (FORMAT_VERSION, 0b11) => (Some(passphrase), Some(pin), None),
             _ => return Err(Error::Corrupt),
         };
         let cost = KdfCost {
@@ -292,11 +352,29 @@ impl Header {
             cost,
             passphrase,
             pin,
+            unprotected,
         })
     }
 }
 
+impl Drop for Header {
+    fn drop(&mut self) {
+        if let Some(key) = self.unprotected.as_mut() {
+            key.zeroize();
+        }
+    }
+}
+
 impl Slot {
+    /// A slot's stored form; zeros for none.
+    fn bytes(slot: Option<&Self>) -> [u8; SLOT_BYTES] {
+        let mut out = [0_u8; SLOT_BYTES];
+        if let Some(slot) = slot {
+            copy_pieces(&mut out, &[&slot.salt, &slot.wrapped]);
+        }
+        out
+    }
+
     /// Seals `key` under the key `secret` derives with a fresh salt.
     fn seal(
         key: &Key,
@@ -574,7 +652,7 @@ mod tests {
 
     #[test]
     fn without_randomness_nothing_is_made() {
-        let refused = create(b"long enough here", b"A", CHEAP, &mut Broken, &mut memory());
+        let refused = create(None, None, CHEAP, &mut Broken, &mut memory());
         assert_eq!(refused.unwrap_err(), Error::NoEntropy);
         let (_, key) = made();
         let sealed = seal_entry(&key, EntryId(16), &EXAMPLES[0], &mut Broken, &mut [0; 128]);
@@ -592,8 +670,8 @@ mod tests {
 
     fn made() -> (Header, Key) {
         create(
-            b"correct horse battery",
-            b"ABXYABXYAB",
+            Some(b"correct horse battery"),
+            Some(b"ABXYABXYAB"),
             CHEAP,
             &mut Counter(0),
             &mut memory(),
@@ -630,7 +708,7 @@ mod tests {
     fn the_header_round_trips_and_dropping_the_pin_disables_it() {
         let (header, _) = made();
         assert_eq!(Header::decode(&header.encode()).unwrap(), header);
-        let no_pin = header.without_pin();
+        let no_pin = header.without_pin().unwrap();
         let decoded = Header::decode(&no_pin.encode()).unwrap();
         assert!(!decoded.has_pin());
         assert_eq!(
@@ -651,10 +729,14 @@ mod tests {
         let (header, _) = made();
         let mut bytes = header.encode();
         assert_eq!(Header::decode(&bytes[1..]).unwrap_err(), Error::Corrupt);
-        bytes[9] = 2;
-        assert_eq!(Header::decode(&bytes).unwrap_err(), Error::Corrupt);
-        bytes[9] = 1;
-        bytes[HEADER_BYTES - 1] ^= 1;
+        bytes[9] = 4;
+        assert_eq!(
+            Header::decode(&bytes).unwrap_err(),
+            Error::Corrupt,
+            "unknown secrets"
+        );
+        bytes[9] = 3;
+        bytes[HEADER_BYTES - 1 - KEY_BYTES] ^= 1;
         let damaged = Header::decode(&bytes).unwrap();
         assert_eq!(
             damaged
@@ -669,9 +751,14 @@ mod tests {
         let (header, key) = made();
         let mut memory = memory();
         let changed = header
-            .with_new_pin(&key, b"XXXX", &mut Counter(50), &mut memory)
+            .with_pin(&key, Some(b"XXXX"), &mut Counter(50), &mut memory)
             .unwrap()
-            .with_new_passphrase(&key, b"a much longer phrase", &mut Counter(90), &mut memory)
+            .with_passphrase(
+                &key,
+                Some(b"a much longer phrase"),
+                &mut Counter(90),
+                &mut memory,
+            )
             .unwrap();
         assert!(changed.unlock_with_pin(b"ABXYABXYAB", &mut memory).is_err());
         assert_eq!(
@@ -688,21 +775,15 @@ mod tests {
     #[test]
     fn weak_secrets_and_too_little_memory_are_refused() {
         let mut memory = memory();
-        let short = create(b"short", b"AB", CHEAP, &mut Counter(0), &mut memory);
+        let short = create(Some(b"short"), None, CHEAP, &mut Counter(0), &mut memory);
         assert_eq!(short.unwrap_err(), Error::PassphraseTooShort);
-        let no_pin = create(
-            b"long enough here",
-            b"",
-            CHEAP,
-            &mut Counter(0),
-            &mut memory,
-        );
-        assert_eq!(no_pin.unwrap_err(), Error::EmptyPin);
+        let empty_pin = create(None, Some(b""), CHEAP, &mut Counter(0), &mut memory);
+        assert_eq!(empty_pin.unwrap_err(), Error::EmptyPin);
         let big = KdfCost {
             memory_kib: 16,
             iterations: 1,
         };
-        let starved = create(b"long enough here", b"A", big, &mut Counter(0), &mut memory);
+        let starved = create(None, Some(b"A"), big, &mut Counter(0), &mut memory);
         assert_eq!(starved.unwrap_err(), Error::BadCost);
     }
 
@@ -715,13 +796,7 @@ mod tests {
     #[test]
     fn entries_seal_and_open_only_under_their_own_key_and_id() {
         let (_, key) = made();
-        let other = create(
-            b"another passphrase",
-            b"B",
-            CHEAP,
-            &mut Counter(200),
-            &mut memory(),
-        );
+        let other = create(None, Some(b"B"), CHEAP, &mut Counter(200), &mut memory());
         let (_, other_key) = other.unwrap();
         for entry in &EXAMPLES {
             let mut buffer = vec![0_u8; 256];
@@ -763,6 +838,68 @@ mod tests {
             seal_entry(&key, EntryId(16), &EXAMPLES[0], &mut entropy, &mut [0; 40]),
             Err(Error::BufferTooSmall)
         );
+    }
+
+    #[test]
+    fn either_secret_may_be_left_out() {
+        let mut memory = memory();
+        let (pin_only, key) =
+            create(None, Some(b"AB"), CHEAP, &mut Counter(3), &mut memory).unwrap();
+        assert!(pin_only.has_pin() && !pin_only.has_passphrase());
+        assert_eq!(
+            pin_only.unlock_with_pin(b"AB", &mut memory).unwrap().0,
+            key.0
+        );
+        assert_eq!(
+            pin_only
+                .unlock_with_passphrase(b"anything at all", &mut memory)
+                .unwrap_err(),
+            Error::NoPassphrase
+        );
+        assert_eq!(pin_only.without_pin().unwrap_err(), Error::LastSecret);
+        assert!(pin_only.unlock_unprotected().is_none());
+        let phrase = Some(&b"a passphrase only"[..]);
+        let (phrase_only, _) = create(phrase, None, CHEAP, &mut Counter(4), &mut memory).unwrap();
+        assert_eq!(
+            phrase_only.unlock_with_pin(b"AB", &mut memory).unwrap_err(),
+            Error::PinDisabled
+        );
+        assert_eq!(Header::decode(&phrase_only.encode()).unwrap(), phrase_only);
+    }
+
+    #[test]
+    fn with_neither_secret_the_key_is_kept_in_the_clear_until_one_is_set() {
+        let mut memory = memory();
+        let (open, key) = create(None, None, CHEAP, &mut Counter(5), &mut memory).unwrap();
+        let stored = open.encode();
+        assert!(stored.windows(KEY_BYTES).any(|window| window == key.0));
+        let decoded = Header::decode(&stored).unwrap();
+        assert_eq!(decoded.unlock_unprotected().unwrap().0, key.0);
+        let protected = decoded
+            .with_pin(&key, Some(b"XYXY"), &mut Counter(6), &mut memory)
+            .unwrap();
+        assert!(protected.unlock_unprotected().is_none());
+        assert!(
+            !protected
+                .encode()
+                .windows(KEY_BYTES)
+                .any(|window| window == key.0)
+        );
+        let opened_again = protected
+            .with_pin(&key, None, &mut Counter(7), &mut memory)
+            .unwrap();
+        assert_eq!(opened_again.unlock_unprotected().unwrap().0, key.0);
+    }
+
+    #[test]
+    fn wrong_pins_cost_a_growing_wait_after_the_first_two() {
+        let seconds = |failures| pin_wait_micros(failures) / 1_000_000;
+        assert_eq!(
+            [seconds(0), seconds(1), seconds(2), seconds(3), seconds(4)],
+            [0, 0, 2, 4, 8]
+        );
+        assert_eq!(seconds(13), 3600);
+        assert_eq!(seconds(u8::MAX), 3600);
     }
 
     #[test]

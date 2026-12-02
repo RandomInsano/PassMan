@@ -14,7 +14,7 @@ use pass_man_core::entry_store::{EntryId, EntryStore, FIRST_ENTRY_ID};
 use pass_man_core::platform::Clock;
 use pass_man_core::vault::{
     self, HEADER_ID, Header, KdfCost, Key, MAX_PIN_FAILURES, MAX_SEALED_BYTES, PIN_FAILURES_ID,
-    decode_pin_failures, encode_pin_failures, open_entry, seal_entry,
+    decode_pin_failures, encode_pin_failures, open_entry, pin_wait_micros, seal_entry,
 };
 
 use crate::rng::HardwareRng;
@@ -78,10 +78,15 @@ pub enum SessionError {
 pub enum PinOutcome {
     /// Right: the vault is open, with this many entries.
     Opened(usize),
-    /// Wrong; this many tries remain.
+    /// Wrong.
     Wrong {
-        /// Tries before the PIN turns off.
-        tries_left: u8,
+        /// Tries before the PIN turns off; `None` when it can't (no passphrase).
+        tries_left: Option<u8>,
+    },
+    /// Too soon after wrong PINs: not tried. This many seconds remain.
+    Wait {
+        /// Seconds until the next try.
+        seconds: u32,
     },
     /// The PIN is off (too many wrong ones): only the passphrase opens the vault.
     Off,
@@ -97,6 +102,9 @@ pub struct VaultSession {
     key: Option<Key>,
     rng: HardwareRng,
     timer: SystemTimer,
+    /// When the next PIN may be tried (system timer microseconds): wrong PINs cost a wait,
+    /// counted from boot after a restart, so cutting the power can't skip it.
+    pin_ready_at: u64,
 }
 
 impl VaultSession {
@@ -109,6 +117,7 @@ impl VaultSession {
             key: None,
             rng: HardwareRng::start(timer),
             timer,
+            pin_ready_at: 0,
         };
         match Card::open(timer) {
             Ok(card) => {
@@ -123,7 +132,30 @@ impl VaultSession {
             log_line!("vault: can't read the vault ({error:?}); nothing will be kept");
             session.card = None;
         }
+        if session.state() == State::Locked {
+            let failures = session.read_failures().unwrap_or(MAX_PIN_FAILURES);
+            session.pin_ready_at = timer.now_micros().saturating_add(pin_wait_micros(failures));
+        }
         session
+    }
+
+    /// Opens a vault made without any secret (it needs none) and loads its entries; `None` if the
+    /// vault is not locked or has a secret.
+    pub fn open_unprotected<const BYTES: usize>(
+        &mut self,
+        entries: &mut EntryStore<BYTES>,
+    ) -> Option<Result<usize, SessionError>> {
+        if self.state() != State::Locked {
+            return None;
+        }
+        let key = self.header.as_ref()?.unlock_unprotected()?;
+        Some(self.open_with(key, entries))
+    }
+
+    /// Seconds before the next PIN may be tried; 0 when it may now.
+    pub fn pin_wait_seconds(&self) -> u32 {
+        let micros = self.pin_ready_at.saturating_sub(self.timer.now_micros());
+        u32::try_from(micros.div_ceil(1_000_000)).unwrap_or(u32::MAX)
     }
 
     /// Where the vault stands.
@@ -141,7 +173,7 @@ impl VaultSession {
         self.header.as_ref().is_some_and(Header::has_pin)
     }
 
-    /// Makes the vault under `passphrase` and `pin` and opens it, empty.
+    /// Makes the vault under each secret given (none for an empty one) and opens it, empty.
     ///
     /// # Errors
     /// [`SessionError`] if there is a vault already, or making or writing it fails.
@@ -155,7 +187,7 @@ impl VaultSession {
         self.expect_state(State::NoVault)?;
         let rng = &mut self.rng;
         let (header, key) = derive(self.timer, watchdog, "making the vault", |memory| {
-            vault::create(passphrase, pin, KdfCost::DEVICE, rng, memory)
+            vault::create(given(passphrase), given(pin), KdfCost::DEVICE, rng, memory)
         })?;
         self.write(PIN_FAILURES_ID, &encode_pin_failures(0))?;
         self.write(HEADER_ID, &header.encode())?;
@@ -185,6 +217,7 @@ impl VaultSession {
             header.unlock_with_passphrase(passphrase, memory)
         })?;
         self.write(PIN_FAILURES_ID, &encode_pin_failures(0))?;
+        self.pin_ready_at = 0;
         self.open_with(key, entries)
     }
 
@@ -202,25 +235,56 @@ impl VaultSession {
         }
     }
 
-    /// Seals `pin` as the new PIN (turning it back on) and clears the failure count.
+    /// Seals `pin` as the new PIN (turning it back on), or drops the PIN for an empty one, and
+    /// clears the failure count. Dropping the last secret leaves the vault opening by itself.
     ///
     /// # Errors
     /// [`SessionError`] if the vault isn't open or writing fails.
     pub fn set_pin(&mut self, pin: &[u8], watchdog: &mut Watchdog) -> Result<(), SessionError> {
-        self.expect_state(State::Open)?;
-        let (Some(header), Some(key)) =
-            (self.header.clone(), self.key.as_ref().map(Key::duplicate))
-        else {
-            return Err(SessionError::WrongState(self.state()));
-        };
+        let (header, key) = self.open_header_and_key()?;
         let rng = &mut self.rng;
-        let header = derive(self.timer, watchdog, "sealing the new PIN", |memory| {
-            header.with_new_pin(&key, pin, rng, memory)
+        let header = derive(self.timer, watchdog, "sealing the PIN", |memory| {
+            header.with_pin(&key, given(pin), rng, memory)
         })?;
         self.write(HEADER_ID, &header.encode())?;
         self.write(PIN_FAILURES_ID, &encode_pin_failures(0))?;
         self.header = Some(header);
+        self.pin_ready_at = 0;
         Ok(())
+    }
+
+    /// Seals `passphrase` as the new recovery passphrase, or drops it for an empty one.
+    ///
+    /// # Errors
+    /// [`SessionError`] if the vault isn't open, the passphrase is too short, or writing fails.
+    pub fn set_passphrase(
+        &mut self,
+        passphrase: &[u8],
+        watchdog: &mut Watchdog,
+    ) -> Result<(), SessionError> {
+        let (header, key) = self.open_header_and_key()?;
+        let rng = &mut self.rng;
+        let header = derive(self.timer, watchdog, "sealing the passphrase", |memory| {
+            header.with_passphrase(&key, given(passphrase), rng, memory)
+        })?;
+        self.write(HEADER_ID, &header.encode())?;
+        self.header = Some(header);
+        Ok(())
+    }
+
+    /// Whether the vault, as it now stands, opens without any secret.
+    pub fn is_unprotected(&self) -> bool {
+        self.header
+            .as_ref()
+            .is_some_and(|header| !header.has_pin() && !header.has_passphrase())
+    }
+
+    fn open_header_and_key(&self) -> Result<(Header, Key), SessionError> {
+        self.expect_state(State::Open)?;
+        match (self.header.clone(), self.key.as_ref().map(Key::duplicate)) {
+            (Some(header), Some(key)) => Ok((header, key)),
+            (None, _) | (_, None) => Err(SessionError::WrongState(self.state())),
+        }
     }
 
     /// Locks the vault: drops the key and zeroes the entries.
@@ -277,32 +341,68 @@ impl VaultSession {
             .clone()
             .ok_or(SessionError::WrongState(State::NoVault))?;
         let failures = self.read_failures()?;
-        if !header.has_pin() || failures >= MAX_PIN_FAILURES {
-            return Ok(PinOutcome::Off);
+        if let Some(refusal) = self.pin_refusal(&header, failures) {
+            return Ok(refusal);
         }
-        let failures = failures.saturating_add(1);
-        self.write(PIN_FAILURES_ID, &encode_pin_failures(failures))?;
+        let failures = self.record_pin_attempt(failures)?;
         let opened = derive(self.timer, watchdog, "checking the PIN", |memory| {
             header.unlock_with_pin(pin, memory)
         });
+        self.pin_checked(opened, &header, failures, entries)
+    }
+
+    /// Why no PIN may be tried now, if so: none set, turned off, or a wait running.
+    fn pin_refusal(&self, header: &Header, failures: u8) -> Option<PinOutcome> {
+        if !header.has_pin() || (header.has_passphrase() && failures >= MAX_PIN_FAILURES) {
+            return Some(PinOutcome::Off);
+        }
+        let seconds = self.pin_wait_seconds();
+        (seconds > 0).then_some(PinOutcome::Wait { seconds })
+    }
+
+    /// Counts the attempt as wrong on the card before it is checked, and starts the wait that
+    /// follows a wrong one; returns the new count.
+    fn record_pin_attempt(&mut self, failures: u8) -> Result<u8, SessionError> {
+        let failures = failures.saturating_add(1);
+        self.write(PIN_FAILURES_ID, &encode_pin_failures(failures))?;
+        self.pin_ready_at = self
+            .timer
+            .now_micros()
+            .saturating_add(pin_wait_micros(failures));
+        Ok(failures)
+    }
+
+    /// Acts on a checked PIN: opens the vault, or reports it wrong (turning the PIN off at the
+    /// limit when a passphrase can stand in).
+    fn pin_checked<const BYTES: usize>(
+        &mut self,
+        opened: Result<Key, SessionError>,
+        header: &Header,
+        failures: u8,
+        entries: &mut EntryStore<BYTES>,
+    ) -> Result<PinOutcome, SessionError> {
+        let turns_off = header.has_passphrase();
         match opened {
             Ok(key) => {
                 self.write(PIN_FAILURES_ID, &encode_pin_failures(0))?;
+                self.pin_ready_at = 0;
                 Ok(PinOutcome::Opened(self.open_with(key, entries)?))
             }
-            Err(SessionError::Vault(vault::Error::WrongSecret)) if failures >= MAX_PIN_FAILURES => {
-                self.turn_pin_off(&header)?;
+            Err(SessionError::Vault(vault::Error::WrongSecret))
+                if turns_off && failures >= MAX_PIN_FAILURES =>
+            {
+                self.turn_pin_off(header)?;
                 Ok(PinOutcome::Off)
             }
             Err(SessionError::Vault(vault::Error::WrongSecret)) => Ok(PinOutcome::Wrong {
-                tries_left: MAX_PIN_FAILURES.saturating_sub(failures),
+                tries_left: turns_off.then(|| MAX_PIN_FAILURES.saturating_sub(failures)),
             }),
             Err(other) => Err(other),
         }
     }
 
     fn turn_pin_off(&mut self, header: &Header) -> Result<(), SessionError> {
-        let header = header.without_pin();
+        let header = header.without_pin().map_err(SessionError::Vault)?;
         self.write(HEADER_ID, &header.encode())?;
         self.header = Some(header);
         log_line!("vault: too many wrong PINs; the PIN is off until the passphrase sets a new one");
@@ -400,6 +500,15 @@ fn derive<Output>(
     log_line!("vault: {what} took {millis} ms");
     watchdog.feed(crate::HANG_TIMEOUT_MICROS);
     result
+}
+
+/// A secret as typed: empty means none.
+const fn given(secret: &[u8]) -> Option<&[u8]> {
+    if secret.is_empty() {
+        None
+    } else {
+        Some(secret)
+    }
 }
 
 /// Opens one stored entry and puts it in `entries`; whether that worked.

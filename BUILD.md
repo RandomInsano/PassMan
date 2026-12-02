@@ -32,10 +32,11 @@ share one session.
 
 The entries live in an encrypted vault, `VAULT.BIN` on the SD card's boot partition (made, empty, at the first
 start with a card). On a card without a vault, type `setup`: it asks for a recovery passphrase (12 characters or
-more) and a PIN (8 of the letters A, B, X, Y, as the hat's keys are marked), each twice. After that the screen
-asks for the PIN at every start; `unlock` on the console takes the passphrase instead. Ten wrong PINs in a row
-turn the PIN off until `unlock` and `pin` set a new one. Without the passphrase and the PIN nothing opens the
-vault; keep the passphrase safe.
+more) and a PIN (8 of the letters A, B, X, Y, as the hat's keys are marked), each typed twice; leave either empty
+for none. With a PIN, the screen asks for it at every start; with a passphrase, `unlock` on the console takes it.
+With neither, the vault opens by itself and anyone holding the card can read it. After two wrong PINs each try
+waits, from 2 s doubling up to an hour (a power cut restarts the wait); with a passphrase, ten wrong PINs turn
+the PIN off until `pin` sets a new one. `pin` and `passphrase` change either, or (left empty) remove it.
 
 Without USB, or to see the loader's log too, use the serial console:
 

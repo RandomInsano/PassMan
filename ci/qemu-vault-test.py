@@ -1,7 +1,8 @@
-"""Boots the QEMU build twice on one blank SD card image and works the console as a person would:
-the first boot makes the vault and adds a login, the second refuses a wrong passphrase, opens the
-vault with the right one and finds the login. Checks the SD driver, FAT, the vault file, the map,
-Argon2id and the sealing end to end. Usage: qemu-vault-test.py <release dir> <card image>.
+"""Boots the QEMU build on blank SD card images and works the console as a person would. A vault
+with a passphrase and a PIN: the first boot makes it and adds a login, the second refuses a wrong
+passphrase, opens it with the right one and finds the login. A vault with neither: it opens by
+itself on the next boot. Checks the SD driver, FAT, the vault file, the map, Argon2id and the
+sealing end to end. Usage: qemu-vault-test.py <release dir> <card image> <second card image>.
 Standard library only; run with python3 -I."""
 import os
 import select
@@ -13,7 +14,7 @@ STEP_SECONDS = 60
 
 FIRST_BOOT = [
     ("no vault yet", "setup\r"),
-    ("recovery passphrase (12", "correct horse battery\r"),
+    ("passphrase: 12 characters", "correct horse battery\r"),
     ("again: ", "correct horse battery\r"),
     ("PIN:", "abxyabxy\r"),
     ("again: ", "ABXYABXY\r"),
@@ -32,6 +33,26 @@ SECOND_BOOT = [
     ("passphrase (not shown): ", "correct horse battery\r"),
     ("unlocked\n> ", "reveal 1\r"),
     ("password: s3cret\n> ", "reboot\r"),
+    ("rebooting on request", None),
+]
+
+
+UNPROTECTED_FIRST_BOOT = [
+    ("no vault yet", "setup\r"),
+    ("passphrase: 12 characters", "\r"),
+    ("PIN:", "\r"),
+    ("the vault is made and open\n> ", "add text\r"),
+    ("name: ", "Note\r"),
+    ("'.':\n", "kept in the clear\r"),
+    ("", ".\r"),
+    ("saved\n> ", "reboot\r"),
+    ("rebooting on request", None),
+]
+
+UNPROTECTED_SECOND_BOOT = [
+    ("vault: opened (it has no secret); 1 entries", None),
+    ("> ", "show 1\r"),
+    ("kept in the clear\n> ", "reboot\r"),
     ("rebooting on request", None),
 ]
 
@@ -71,9 +92,11 @@ def fail(problem, output):
 
 
 def main():
-    release, card = sys.argv[1], sys.argv[2]
+    release, card, second_card = sys.argv[1], sys.argv[2], sys.argv[3]
     boot(release, card, FIRST_BOOT)
     boot(release, card, SECOND_BOOT)
+    boot(release, second_card, UNPROTECTED_FIRST_BOOT)
+    boot(release, second_card, UNPROTECTED_SECOND_BOOT)
 
 
 if __name__ == "__main__":
