@@ -19,6 +19,7 @@ use zeroize::Zeroize;
 use crate::entry_store::{Content, Entry, EntryStore, Kind};
 use crate::ui::layout::{PANEL_COLUMNS, TEXT_WINDOW_LINES};
 use crate::ui::manual::Manual;
+use crate::ui::widgets::{MARQUEE_STEP_MICROS, marquee_offset};
 use crate::vault::{PIN_LENGTH, PIN_SYMBOLS};
 
 mod screens;
@@ -185,6 +186,16 @@ pub struct QuickMenu {
     note: NoteText,
     /// How much of the part being typed is out, if the board says.
     typing_progress: Option<TypingProgress>,
+    /// How far a long name in focus has scrolled.
+    marquee: MarqueeClock,
+}
+
+/// When the text in focus came into focus, and the scrolling step drawn last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MarqueeClock {
+    /// Set by the first [`QuickMenu::tick`] after the focus moved.
+    since: Option<u64>,
+    step: usize,
 }
 
 /// A short line of text made at run time.
@@ -265,6 +276,7 @@ impl QuickMenu {
             pin_pad: PinPad::EMPTY,
             note: NoteText::EMPTY,
             typing_progress: None,
+            marquee: MarqueeClock::RESTARTED,
         }
     }
 
@@ -326,16 +338,51 @@ impl QuickMenu {
             View::Entry(view) => self.press_entry(key, view, entries),
             View::Guide(manual) => self.press_guide(key, manual),
         };
+        let moved = self.position() != before;
+        if moved {
+            self.marquee = MarqueeClock::RESTARTED;
+        }
         match special {
             Some(response) => response,
-            None if self.position() == before => Response::Unchanged,
-            None => Response::Redraw,
+            None if moved => Response::Redraw,
+            None => Response::Unchanged,
+        }
+    }
+
+    /// Scrolls a name too long for its place, if one is in focus: the selected list row, the
+    /// highlighted card's value, or an open entry's name in the header. It rests two seconds, moves
+    /// a character every quarter second, rests at the end and starts again. Call on every pass of
+    /// the main loop; draw when it says.
+    pub fn tick<const BYTES: usize>(
+        &mut self,
+        now_micros: u64,
+        entries: &EntryStore<BYTES>,
+    ) -> Redraw {
+        if self.activity == Activity::Typing {
+            return Redraw::NotNeeded;
+        }
+        let since = *self.marquee.since.get_or_insert(now_micros);
+        let elapsed = now_micros.saturating_sub(since);
+        let step = elapsed
+            .checked_div(MARQUEE_STEP_MICROS)
+            .and_then(|step| usize::try_from(step).ok())
+            .unwrap_or(0);
+        let before = core::mem::replace(&mut self.marquee.step, step);
+        let moved = self
+            .focus_overflows(entries)
+            .iter()
+            .any(|&overflow| marquee_offset(overflow, before) != marquee_offset(overflow, step));
+        if moved {
+            Redraw::Needed
+        } else {
+            Redraw::NotNeeded
         }
     }
 
     /// Records that the board started typing what [`Response::Type`] asked for.
     pub fn typing_started(&mut self) -> Redraw {
         self.activity = Activity::Typing;
+        self.marquee = MarqueeClock::RESTARTED;
         self.typing_progress = None;
         Redraw::Needed
     }
@@ -361,6 +408,7 @@ impl QuickMenu {
     ) -> Redraw {
         self.activity = Activity::Idle;
         self.typing_progress = None;
+        self.marquee = MarqueeClock::RESTARTED;
         self.view = match (self.view, self.entry(entries), end) {
             (View::Entry(view), Some(entry), TypingEnd::Finished)
                 if entry.kind() == Kind::Login =>
@@ -383,6 +431,7 @@ impl QuickMenu {
     }
 
     fn reset_to_home(&mut self) {
+        self.marquee = MarqueeClock::RESTARTED;
         self.section = Kind::Login;
         self.selected = 0;
         self.home = HomeItem::Logins;
@@ -528,6 +577,14 @@ impl TypeRequest {
             | (Part::Text, Content::Login { .. }) => None,
         }
     }
+}
+
+impl MarqueeClock {
+    /// Nothing scrolled; the clock starts at the next tick.
+    const RESTARTED: Self = Self {
+        since: None,
+        step: 0,
+    };
 }
 
 impl HomeItem {
@@ -1422,6 +1479,91 @@ mod tests {
         let mut menu = open_login(&store);
         assert_eq!(menu.go_home(), Redraw::Needed);
         assert_eq!((menu.view, menu.gate()), (View::Home, Gate::Open));
+    }
+
+    /// A list whose second login has a name too long for a row.
+    fn long_names() -> Store {
+        let mut store = Store::new();
+        store.add(&Entry::login("Short", "me", "pw")).unwrap();
+        store
+            .add(&Entry::login(
+                "A name much too long for one row",
+                "someone@example.com",
+                "pw",
+            ))
+            .unwrap();
+        store
+    }
+
+    #[test]
+    fn a_long_name_in_focus_scrolls_after_two_seconds() {
+        let store = long_names();
+        let mut menu = QuickMenu::new();
+        press_all(&mut menu, &store, &[Key::Select, Key::Down]);
+        let start = 1_000_000;
+        assert_eq!(
+            menu.tick(start, &store),
+            Redraw::NotNeeded,
+            "the clock starts"
+        );
+        let still = drawn(&menu, &store);
+        assert_eq!(menu.tick(start + 1_999_999, &store), Redraw::NotNeeded);
+        assert_eq!(menu.tick(start + 2_000_000, &store), Redraw::Needed);
+        assert!(!drawn(&menu, &store).same_as(&still), "the name moved");
+        assert_eq!(
+            menu.tick(start + 2_100_000, &store),
+            Redraw::NotNeeded,
+            "same step"
+        );
+        assert_eq!(menu.tick(start + 2_250_000, &store), Redraw::Needed);
+    }
+
+    #[test]
+    fn moving_the_focus_restarts_the_scrolling() {
+        let store = long_names();
+        let mut menu = QuickMenu::new();
+        press_all(&mut menu, &store, &[Key::Select, Key::Down]);
+        menu.tick(0, &store);
+        menu.tick(3_000_000, &store);
+        menu.press(Key::Up, &store);
+        menu.press(Key::Down, &store);
+        let restarted = drawn(&menu, &store);
+        menu.tick(5_000_000, &store);
+        assert_eq!(
+            menu.tick(6_000_000, &store),
+            Redraw::NotNeeded,
+            "two seconds from the move"
+        );
+        assert!(drawn(&menu, &store).same_as(&restarted));
+    }
+
+    #[test]
+    fn names_that_fit_never_ask_for_a_redraw() {
+        let store = long_names();
+        let mut menu = QuickMenu::new();
+        menu.press(Key::Select, &store);
+        menu.tick(0, &store);
+        for second in 1..30 {
+            assert_eq!(menu.tick(second * 1_000_000, &store), Redraw::NotNeeded);
+        }
+    }
+
+    #[test]
+    fn an_open_login_scrolls_its_name_and_a_long_username() {
+        let store = long_names();
+        let mut menu = QuickMenu::new();
+        press_all(&mut menu, &store, &[Key::Select, Key::Down, Key::Select]);
+        assert!(menu.focus_overflows(&store)[0] > 0, "the header's name");
+        assert!(menu.focus_overflows(&store)[1] > 0, "the username card");
+        menu.press(Key::Down, &store);
+        assert_eq!(menu.focus_overflows(&store)[1], 0, "the tab card is short");
+        menu.press(Key::Select, &store);
+        menu.typing_started();
+        assert_eq!(
+            menu.tick(10_000_000, &store),
+            Redraw::NotNeeded,
+            "not while typing"
+        );
     }
 
     /// A login with the longest name, username and password, and a text item at the longest lines.

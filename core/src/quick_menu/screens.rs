@@ -11,13 +11,14 @@ use super::{
 };
 use crate::ui::cards::{Badge, Card, CardProgress, CardState, Icon, NoticePanel, PinEntry, Tone};
 use crate::ui::layout::{
-    BODY_Y, CARD_GAP, CARD_HEIGHT, LINE_PITCH, LIST_ROWS, LIST_TOP_PAD, SCREEN, TEXT_WINDOW_LINES,
+    BODY_Y, CARD_COLUMNS, CARD_GAP, CARD_HEIGHT, LINE_PITCH, LIST_ROWS, LIST_TOP_PAD, ROW_COLUMNS,
+    SCREEN, TEXT_WINDOW_LINES,
 };
 use crate::ui::manual::Manual;
 use crate::ui::theme::BG;
 use crate::ui::widgets::{
-    Canvas, Header, HintBands, ListRow, ListScrollBar, ReadingProgress, RowState, ShortText,
-    Status, TextPanel,
+    Canvas, Header, HintBands, ListRow, ListScrollBar, Marquee, ReadingProgress, RowState,
+    ShortText, Status, TextPanel,
 };
 
 /// Characters the keyboard types in a second (a press and a release are a report each, 2 ms
@@ -89,6 +90,7 @@ impl QuickMenu {
         let header = Header {
             path: &["pass_man"],
             status: Some(Status::Demo),
+            marquee: Marquee::Still,
         };
         header.draw(target)?;
         let hints = HintBands {
@@ -111,6 +113,7 @@ impl QuickMenu {
         let header = Header {
             path: &["pass_man"],
             status: Some(Status::Locked),
+            marquee: Marquee::Still,
         };
         header.draw(target)?;
         let note = lock_lines(note, self.note.as_str());
@@ -137,6 +140,7 @@ impl QuickMenu {
         let header = Header {
             path: &["pass_man"],
             status: self.status(Some(Status::Unlocked)),
+            marquee: Marquee::Still,
         };
         header.draw(target)?;
         let hints = HintBands {
@@ -192,6 +196,7 @@ impl QuickMenu {
             label: home.subtitle,
             value: home.title,
             state,
+            marquee: Marquee::Still,
         };
         card.draw(target, card_top(index))
     }
@@ -221,6 +226,7 @@ impl QuickMenu {
         let row = ListRow {
             text: none,
             state: RowState::Muted,
+            marquee: Marquee::Still,
         };
         row.draw(target, list_top(0))
     }
@@ -244,6 +250,7 @@ impl QuickMenu {
         let header = Header {
             path: &[title, ""],
             status: self.status(usual),
+            marquee: Marquee::Still,
         };
         header.draw(target)
     }
@@ -266,9 +273,14 @@ impl QuickMenu {
             } else {
                 RowState::Normal
             };
+            let marquee = match state {
+                RowState::Selected => self.focus_marquee(),
+                RowState::Normal | RowState::Muted => Marquee::Still,
+            };
             let line = ListRow {
                 text: entry.name,
                 state,
+                marquee,
             };
             line.draw(target, list_top(row))?;
         }
@@ -302,30 +314,93 @@ impl QuickMenu {
         let header = Header {
             path: &["logins", name],
             status: self.status(Some(self.login_status(view))),
+            marquee: self.focus_marquee(),
         };
         header.draw(target)?;
         self.login_hints(view).draw(target)?;
         let values = [username, "next field", HIDDEN_PASSWORD];
         for (index, item) in LoginItem::ALL.into_iter().enumerate() {
-            let state = login_card_state(view, item);
             let value = values.get(index).copied().unwrap_or_default();
-            let label = LOGIN_LABELS.get(index).copied().unwrap_or_default();
-            let badge = match state {
-                CardState::Done => Badge::Check,
-                CardState::Normal | CardState::Selected => {
-                    Badge::Number(u8::try_from(index.saturating_add(1)).unwrap_or(0))
-                }
-            };
-            let card = Card {
-                badge,
-                label,
-                value,
-                state,
-            };
+            let card = self.login_card(view, index, item, value);
             card.draw(target, card_top(index))?;
-            self.draw_typing_bar(state, card_top(index), target)?;
+            self.draw_typing_bar(card.state, card_top(index), target)?;
         }
         Ok(())
+    }
+
+    /// The card for `item` (at `index`) of a login: highlighted, sent or waiting.
+    fn login_card<'text>(
+        &self,
+        view: EntryView,
+        index: usize,
+        item: LoginItem,
+        value: &'text str,
+    ) -> Card<'text> {
+        let state = login_card_state(view, item);
+        let badge = match state {
+            CardState::Done => Badge::Check,
+            CardState::Normal | CardState::Selected => {
+                Badge::Number(u8::try_from(index.saturating_add(1)).unwrap_or(0))
+            }
+        };
+        let marquee = match state {
+            CardState::Selected => self.focus_marquee(),
+            CardState::Normal | CardState::Done => Marquee::Still,
+        };
+        Card {
+            badge,
+            label: LOGIN_LABELS.get(index).copied().unwrap_or_default(),
+            value,
+            state,
+            marquee,
+        }
+    }
+
+    /// The scrolling of the text in focus, as far as the clock has got.
+    const fn focus_marquee(&self) -> Marquee {
+        Marquee::Step(self.marquee.step)
+    }
+
+    /// How many characters too long each text in focus is for its place (0 when it fits, or
+    /// when nothing is in focus): the header's entry name, then the selected row or card value.
+    pub(super) fn focus_overflows<const BYTES: usize>(
+        &self,
+        entries: &EntryStore<BYTES>,
+    ) -> [usize; 2] {
+        if matches!(self.gate, Gate::Locked(_)) {
+            return [0, 0];
+        }
+        match (self.view, self.entry(entries)) {
+            (View::List, Some(entry)) => [overflow(entry.name, ROW_COLUMNS), 0],
+            (View::Entry(view), Some(entry)) => self.entry_overflows(entry, view),
+            (View::Notice | View::Home | View::List | View::Guide(_) | View::Entry(_), _) => [0, 0],
+        }
+    }
+
+    fn entry_overflows(&self, entry: Entry<'_>, view: EntryView) -> [usize; 2] {
+        let (path, status) = match entry.content {
+            Content::Login { .. } => (["logins", entry.name], Some(self.login_status(view))),
+            Content::Text(_) => (["text", entry.name], self.text_status()),
+        };
+        let header = Header {
+            path: &path,
+            status: self.status(status),
+            marquee: Marquee::Still,
+        };
+        let name = overflow(entry.name, header.last_columns());
+        let value = match (entry.content, view.cursor) {
+            (Content::Login { username, .. }, LoginItem::Username) => {
+                overflow(username, CARD_COLUMNS)
+            }
+            (Content::Login { .. }, LoginItem::Tab | LoginItem::Password)
+            | (Content::Text(_), _) => 0,
+        };
+        [name, value]
+    }
+
+    /// "typing" while a text item goes out; nothing otherwise.
+    fn text_status(&self) -> Option<Status<'static>> {
+        (self.activity == Activity::Typing).then_some(Status::Typing)
     }
 
     /// "ready", then "1/3 sent", then "all sent"; "typing" while a part goes out.
@@ -379,10 +454,11 @@ impl QuickMenu {
         view: EntryView,
         target: &mut Target,
     ) -> Result<(), Target::Error> {
-        let usual = (self.activity == Activity::Typing).then_some(Status::Typing);
+        let usual = self.text_status();
         let header = Header {
             path: &["text", name],
             status: self.status(usual),
+            marquee: self.focus_marquee(),
         };
         header.draw(target)?;
         let total = text_rows(text).count();
@@ -429,6 +505,7 @@ impl QuickMenu {
         let header = Header {
             path: &["how-to", ""],
             status: self.status(None),
+            marquee: Marquee::Still,
         };
         header.draw(target)?;
         let hints = HintBands {
@@ -520,6 +597,11 @@ fn lock_lines(note: LockNote, made: &str) -> NoteLines<'_> {
         ),
         LockNote::Checking => calm(["checking...", "", ""], 1),
     }
+}
+
+/// How many characters `text` has beyond `columns`.
+fn overflow(text: &str, columns: usize) -> usize {
+    text.chars().count().saturating_sub(columns)
 }
 
 /// The top of card number `index` in the body.

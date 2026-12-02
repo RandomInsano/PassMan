@@ -21,8 +21,8 @@ use crate::ui::theme::{
     TRACK,
 };
 use crate::ui::widgets::{
-    Canvas, Ink, ShortText, draw_fitted, draw_text, draw_tick, fitted, outlined, proportion,
-    rounded, shifted, text_width,
+    Canvas, Ink, Marquee, ShortText, draw_fitted, draw_text, draw_tick, fitted, outlined,
+    proportion, rounded, shifted, shown, text_width,
 };
 
 /// How a card looks.
@@ -70,6 +70,8 @@ pub struct Card<'text> {
     pub value: &'text str,
     /// How it looks.
     pub state: CardState,
+    /// How a value too long for the card is shown.
+    pub marquee: Marquee,
 }
 
 /// A 3 px bar along a card's foot showing how much of a part has been typed.
@@ -237,25 +239,22 @@ impl Card<'_> {
             Badge::Icon(_) => (CARD_ICON_TEXT_X, palette.value, palette.label),
             Badge::Number(_) | Badge::Check => (CARD_TEXT_X, palette.label, palette.value),
         };
-        let (first, second) = match self.badge {
-            Badge::Icon(_) => (self.value, self.label),
-            Badge::Number(_) | Badge::Check => (self.label, self.value),
-        };
         let columns = match self.badge {
             Badge::Icon(_) => CARD_COLUMNS.saturating_sub(1),
             Badge::Number(_) | Badge::Check => CARD_COLUMNS,
         };
+        let value = shown(self.value, columns, self.marquee);
+        let label = fitted(self.label, columns);
+        let (first, second) = match self.badge {
+            Badge::Icon(_) => (value, label),
+            Badge::Number(_) | Badge::Check => (label, value),
+        };
         let first_at = Point::new(left, top.saturating_add(LABEL_OFFSET));
         let second_at = Point::new(left, top.saturating_add(VALUE_OFFSET));
+        draw_fitted(target, &first, first_at, Ink::on(first_color, palette.fill))?;
         draw_fitted(
             target,
-            &fitted(first, columns),
-            first_at,
-            Ink::on(first_color, palette.fill),
-        )?;
-        draw_fitted(
-            target,
-            &fitted(second, columns),
+            &second,
             second_at,
             Ink::on(second_color, palette.fill),
         )?;
@@ -503,6 +502,7 @@ mod tests {
             label: "username",
             value: "hello@example.com",
             state,
+            marquee: Marquee::Still,
         }
     }
 
@@ -560,6 +560,7 @@ mod tests {
                 label: "12 accounts",
                 value: "Logins",
                 state: CardState::Normal,
+                marquee: Marquee::Still,
             };
             let frame = drawn(&card);
             assert!(frame.has_in(TEXT, (54, 48, 130, 70)), "the title, bright");
@@ -573,6 +574,32 @@ mod tests {
                 "icon is not bright text"
             );
         }
+    }
+
+    #[test]
+    fn a_scrolling_value_moves_along_and_keeps_to_the_card() {
+        let long = Card {
+            value: "someone.with.a.long.address@example.com",
+            ..login_card(CardState::Normal, Badge::Number(1))
+        };
+        let still = drawn(&long);
+        let moved = drawn(&Card {
+            marquee: Marquee::Step(12),
+            ..long
+        });
+        assert!(!still.same_as(&moved), "the window has moved on");
+        assert!(
+            !moved.has_in(TEXT, (219, 72, 234, 96)),
+            "it still keeps to its columns"
+        );
+        let start = drawn(&Card {
+            marquee: Marquee::Step(0),
+            ..long
+        });
+        assert!(
+            start.has_in(TEXT, (208, 72, 218, 96)),
+            "no tilde: the last column is a letter"
+        );
     }
 
     #[test]

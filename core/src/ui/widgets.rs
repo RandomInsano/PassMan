@@ -96,6 +96,19 @@ pub struct Header<'text> {
     pub path: &'text [&'text str],
     /// Shown at the right.
     pub status: Option<Status<'text>>,
+    /// How a last segment too long for its room is shown.
+    pub marquee: Marquee,
+}
+
+/// How a text too long for its room is shown: cut with a `~`, or scrolling (for the text in
+/// focus), after a pause, a character a step, pausing again at the end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Marquee {
+    /// Cut, ending in `~`.
+    Still,
+    /// Scrolled as far as this many steps of [`MARQUEE_STEP_MICROS`] since it came into focus
+    /// take it.
+    Step(usize),
 }
 
 /// The words beside the four buttons; `None` hides one (the button does nothing there).
@@ -125,10 +138,12 @@ pub enum RowState {
 /// One line of a list.
 #[derive(Debug, Clone, Copy)]
 pub struct ListRow<'text> {
-    /// What it says; cut to [`ROW_COLUMNS`] with a `~`.
+    /// What it says, in [`ROW_COLUMNS`].
     pub text: &'text str,
     /// How it looks.
     pub state: RowState,
+    /// How a name too long for the row is shown.
+    pub marquee: Marquee,
 }
 
 /// The thin bar at a list's right edge, drawn only when the list is longer than the screen.
@@ -186,6 +201,10 @@ enum Side {
 const LABEL_COLUMNS: usize = 11;
 /// Longest parent segment in a header's path.
 const PARENT_COLUMNS: usize = 8;
+/// How often a scrolling text moves on a character.
+pub const MARQUEE_STEP_MICROS: u64 = 250_000;
+/// Steps a scrolling text rests at each end: two seconds.
+const MARQUEE_PAUSE_STEPS: usize = 8;
 
 impl Ink {
     /// Regular text on `background`.
@@ -294,21 +313,47 @@ impl Header<'_> {
     /// # Errors
     /// Whatever `target` reports.
     pub fn draw<Target: Canvas>(&self, target: &mut Target) -> Result<(), Target::Error> {
-        let used = self.draw_status(target)?;
-        let room = SCREEN
-            .saturating_sub(HEADER_INSET.saturating_mul(2))
-            .saturating_sub(used)
-            .saturating_sub(CELL_WIDTH);
-        let columns = usize::try_from(room.checked_div(CELL_WIDTH).unwrap_or(0)).unwrap_or(0);
-        self.draw_path(columns, target)?;
+        self.draw_status(target)?;
+        self.draw_path(self.path_columns(), target)?;
         let line = HEADER_Y.saturating_add(HEADER_HEIGHT).saturating_sub(1);
         draw_dashes(target, line)
     }
 
-    /// Paints the status at the right; returns the pixels it takes.
-    fn draw_status<Target: Canvas>(&self, target: &mut Target) -> Result<i32, Target::Error> {
+    /// Characters the last segment of the path has room for, beside the status.
+    pub fn last_columns(&self) -> usize {
+        let parents = self
+            .path
+            .split_last()
+            .map_or(&[][..], |(_, parents)| parents);
+        let mut left = self.path_columns();
+        for parent in parents {
+            let taken = fitted(parent, left.min(PARENT_COLUMNS)).columns();
+            left = left.saturating_sub(taken.saturating_add(1));
+        }
+        left
+    }
+
+    /// Characters the whole path has room for, beside the status.
+    fn path_columns(&self) -> usize {
+        let room = SCREEN
+            .saturating_sub(HEADER_INSET.saturating_mul(2))
+            .saturating_sub(self.status_width())
+            .saturating_sub(CELL_WIDTH);
+        usize::try_from(room.checked_div(CELL_WIDTH).unwrap_or(0)).unwrap_or(0)
+    }
+
+    /// Pixels the status takes, its mark included.
+    fn status_width(&self) -> i32 {
+        self.status.map_or(0, |status| {
+            let mut buffer = ShortText::new();
+            text_width(status.words(&mut buffer)).saturating_add(status.mark().width())
+        })
+    }
+
+    /// Paints the status at the right.
+    fn draw_status<Target: Canvas>(&self, target: &mut Target) -> Result<(), Target::Error> {
         let Some(status) = self.status else {
-            return Ok(0);
+            return Ok(());
         };
         let mut buffer = ShortText::new();
         let words = status.words(&mut buffer);
@@ -323,8 +368,7 @@ impl Header<'_> {
         };
         let top = text_top(HEADER_Y, HEADER_HEIGHT);
         draw_text(target, words, Point::new(words_x, top), Ink::on(color, BG))?;
-        draw_mark(target, mark, words_x.saturating_sub(mark.width()))?;
-        Ok(words_width.saturating_add(mark.width()))
+        draw_mark(target, mark, words_x.saturating_sub(mark.width()))
     }
 
     /// Paints the path in at most `columns` characters: parents, each followed by `/`, then the
@@ -345,7 +389,7 @@ impl Header<'_> {
             column = draw_text(target, "/", Point::new(column, top), ink)?;
             left = left.saturating_sub(shown.columns().saturating_add(1));
         }
-        let shown = fitted(last, left);
+        let shown = shown(last, left, self.marquee);
         draw_fitted(
             target,
             &shown,
@@ -391,7 +435,7 @@ impl ListRow<'_> {
         }
         let left = ROW_X.saturating_add(ROW_TEXT_INSET);
         let at = Point::new(left, text_top(top, LINE_PITCH));
-        let shown = fitted(self.text, ROW_COLUMNS);
+        let shown = shown(self.text, ROW_COLUMNS, self.marquee);
         draw_fitted(target, &shown, at, Ink::on(color, background))?;
         Ok(())
     }
@@ -511,6 +555,48 @@ pub fn fitted(text: &str, columns: usize) -> Fitted<'_> {
     Fitted {
         head: text.get(..end).unwrap_or_default(),
         cut: columns > 0,
+    }
+}
+
+/// `text` in `columns` characters as `marquee` says: cut with a `~`, or the window a scrolling text
+/// has reached (no `~`: the rest comes into view).
+pub fn shown(text: &str, columns: usize, marquee: Marquee) -> Fitted<'_> {
+    let overflow = text.chars().count().saturating_sub(columns);
+    match marquee {
+        Marquee::Step(step) if overflow > 0 => {
+            window(text, marquee_offset(overflow, step), columns)
+        }
+        Marquee::Step(_) | Marquee::Still => fitted(text, columns),
+    }
+}
+
+/// How many characters a text `overflow` characters too long has scrolled after `step` steps: it
+/// rests at the start, moves a character a step to the end, rests there, and starts again.
+pub fn marquee_offset(overflow: usize, step: usize) -> usize {
+    // At rest for the first steps, then one character a step; once at the end, at rest for as
+    // long again before the next round.
+    let resting = MARQUEE_PAUSE_STEPS.saturating_sub(1);
+    let cycle = overflow
+        .saturating_add(resting.saturating_mul(2))
+        .saturating_add(1);
+    step.checked_rem(cycle)
+        .unwrap_or(0)
+        .saturating_sub(resting)
+        .min(overflow)
+}
+
+/// `columns` characters of `text` from character `skip` on.
+fn window(text: &str, skip: usize, columns: usize) -> Fitted<'_> {
+    let byte_at = |characters: usize| {
+        text.char_indices()
+            .nth(characters)
+            .map_or(text.len(), |(byte, _)| byte)
+    };
+    let start = byte_at(skip);
+    let end = byte_at(skip.saturating_add(columns));
+    Fitted {
+        head: text.get(start..end).unwrap_or_default(),
+        cut: false,
     }
 }
 
@@ -726,6 +812,41 @@ mod tests {
     }
 
     #[test]
+    fn a_scrolling_text_rests_moves_rests_and_starts_again() {
+        let offsets: std::vec::Vec<usize> = (0..24).map(|step| marquee_offset(3, step)).collect();
+        assert_eq!(
+            offsets,
+            [
+                0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 3, 3, 3, 3, 3, 3, 3, 0, 0, 0, 0, 0, 0
+            ]
+        );
+        assert_eq!(marquee_offset(0, 9), 0);
+    }
+
+    #[test]
+    fn a_scrolling_text_shows_a_window_without_a_tilde() {
+        let text =
+            |shown: Fitted<'_>| std::format!("{}{}", shown.head, if shown.cut { "~" } else { "" });
+        assert_eq!(text(shown("abcdefgh", 5, Marquee::Still)), "abcd~");
+        assert_eq!(text(shown("abcdefgh", 5, Marquee::Step(0))), "abcde");
+        assert_eq!(text(shown("abcdefgh", 5, Marquee::Step(9))), "cdefg");
+        assert_eq!(text(shown("abcdefgh", 5, Marquee::Step(15))), "defgh");
+        assert_eq!(text(shown("short", 5, Marquee::Step(15))), "short");
+        assert_eq!(text(shown("héllo wörld", 5, Marquee::Step(13))), "wörld");
+    }
+
+    #[test]
+    fn the_header_knows_the_room_left_for_its_last_segment() {
+        let header = Header {
+            path: &["logins", "Mail"],
+            status: Some(Status::Ready),
+            marquee: Marquee::Still,
+        };
+        // 22 columns less "ready" and its dot (64 px) and a gap: 15; less "logins/": 8.
+        assert_eq!(header.last_columns(), 8);
+    }
+
+    #[test]
     fn proportion_scales_and_never_divides_by_zero() {
         assert_eq!(proportion(1, 4, 112), 28);
         assert_eq!(proportion(4, 4, 112), 112);
@@ -759,6 +880,7 @@ mod tests {
         let header = Header {
             path: &["logins", "Mail"],
             status: Some(Status::Demo),
+            marquee: Marquee::Still,
         };
         header.draw(&mut frame).unwrap();
         assert_eq!(frame.at(0, 47), BORDER);
@@ -778,6 +900,7 @@ mod tests {
         let header = Header {
             path: &["logins", "A very long name indeed"],
             status: Some(Status::Sent { done: 3, total: 3 }),
+            marquee: Marquee::Still,
         };
         header.draw(&mut frame).unwrap();
         let tick_left = 232 - 80 - STATUS_GAP - 10;
@@ -794,6 +917,7 @@ mod tests {
         let selected = ListRow {
             text: "Mail",
             state: RowState::Selected,
+            marquee: Marquee::Still,
         };
         selected.draw(&mut frame, 54).unwrap();
         assert_eq!(frame.at(150, 64), AMBER);
@@ -804,6 +928,7 @@ mod tests {
         let plain = ListRow {
             text: "Mail",
             state: RowState::Normal,
+            marquee: Marquee::Still,
         };
         plain.draw(&mut frame, 54).unwrap();
         assert_eq!(frame.count(AMBER), 0);
@@ -816,6 +941,7 @@ mod tests {
         let row = ListRow {
             text: "A name far too long for one row of the list",
             state: RowState::Normal,
+            marquee: Marquee::Still,
         };
         row.draw(&mut frame, 54).unwrap();
         assert!(!frame.has_in(TEXT, (14 + 210, 54, 240, 76)));
@@ -920,6 +1046,7 @@ mod tests {
         let row = ListRow {
             text: "Mail",
             state: RowState::Normal,
+            marquee: Marquee::Still,
         };
         row.draw(&mut frame, 54).unwrap();
         assert_eq!(frame.most_writes(), 1);
