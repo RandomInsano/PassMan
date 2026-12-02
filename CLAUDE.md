@@ -25,7 +25,7 @@ library packaging.
   not enumerate the Pi through any hub tried. On hardware the USB link still runs beside the UART and logs its
   state. The log (`log.rs`, `log_line!`) keeps one 64 KiB `LogBuffer` per console (enough to show a whole text item) (`log::Sink`): the UART drains
   its copy a FIFO's worth (16 bytes) per pass, so the main loop never blocks; the app's USB port drains its copy
-  while a terminal has it open (DTR), so `screen /dev/cu.usbmodemapp1` shows the whole log with the hat on.
+  while a terminal has it open (DTR), so `screen /dev/cu.usbmodempass_man1` (macOS names it `usbmodem` + the USB serial number + 1; it can't drop the `usbmodem`) shows the whole log with the hat on.
 - `tools/`: `pi-zero-image.sh` (build + SD boot directory), `deploy.sh`/`deploy.py` (install over USB),
   `qemu-pi-zero.sh` (the `cargo run` runner). `BUILD.md` has the steps.
 
@@ -131,7 +131,11 @@ mechanically, add it to `clippy.toml`, the `core/src/lib.rs` lints or `ci/check-
 - Start-up time (2026-12-01): `config.txt` uses the cut-down GPU firmware (`start_cd.elf`, `gpu_mem=16`) and
   `boot_delay=0`; before that a reboot took about 2.9 s to bring the USB port back. A card set up earlier still has
   `start.elf`: copy the new `target/pi-zero-boot/` over it once. The `boot:` log line gives the split between the
-  firmware and the app.
+  firmware and the app. Measured with a temporary timestamp on every log line: the firmware hands over at ~920 ms;
+  the app then spends ~210 ms reading the vault's 64 page boundaries (132 reads, two SD blocks each: FAT and
+  data, ~0.8 ms a block), 125 ms on the ST7789's datasheet waits (`pirate_audio::Panel`; mipidsi's own model
+  waited 300 ms) and 50 ms drawing the menu. Powering USB on takes the GPU ~530 ms, so the app asks for it
+  before the display starts and collects it after the menu (`mailbox::request_power_on`).
 - The vault (`vault_session.rs`) runs Argon2id (`KdfCost::DEVICE`, 8 MiB, 3 passes) with the data cache off,
   at an unmeasured speed: the watchdog is stretched to 16 s around each run and the time is logged
   (`vault: ... took N ms`). Measure it on hardware before raising the cost; setup runs it twice.

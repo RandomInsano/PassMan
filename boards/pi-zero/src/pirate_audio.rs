@@ -11,9 +11,14 @@ use core::convert::Infallible;
 use embedded_hal::delay::DelayNs;
 use embedded_hal::digital::{InputPin, OutputPin};
 use embedded_hal_bus::spi::{DeviceError, ExclusiveDevice};
+use mipidsi::dcs::{
+    BitsPerPixel, EnterNormalMode, ExitSleepMode, InterfaceExt, PixelFormat, SetAddressMode,
+    SetDisplayOn, SetInvertMode, SetPixelFormat,
+};
+use mipidsi::interface::Interface;
 use mipidsi::interface::{SpiError as InterfaceError, SpiInterface};
-use mipidsi::models::ST7789;
-use mipidsi::options::{ColorInversion, Orientation, Rotation};
+use mipidsi::models::{Model, ModelInitError, ST7789};
+use mipidsi::options::{ColorInversion, ModelOptions, Orientation, Rotation};
 use mipidsi::{Builder, InitError, NoResetPin};
 use pass_man_core::debounce::{Debouncer, Level};
 use pass_man_core::quick_menu::Key;
@@ -24,19 +29,29 @@ use crate::timer::SystemTimer;
 
 /// The display panel's size in pixels, both ways.
 const DISPLAY_PIXELS: u16 = 240;
+/// The ST7789's wait after a software reset: 5 ms from sleep, but 120 ms if the panel was awake, as
+/// it is when the app restarts without a power cut (ST7789V datasheet, SWRESET).
+const RESET_WAIT_MICROS: u32 = 120_000;
+/// The ST7789's wait after leaving sleep, before the next command (datasheet, SLPOUT).
+const WAKE_WAIT_MICROS: u32 = 5_000;
 
 /// The display's SPI device: SPI0 with GPIO 7 as chip select.
 pub type DisplaySpi = ExclusiveDevice<Spi0, Output, SystemTimer>;
 
 /// The display, ready for `embedded-graphics`; `'buffer` is the SPI interface's pixel buffer.
 pub type Display<'buffer> =
-    mipidsi::Display<SpiInterface<'buffer, DisplaySpi, Output>, ST7789, NoResetPin>;
+    mipidsi::Display<SpiInterface<'buffer, DisplaySpi, Output>, Panel, NoResetPin>;
 
 /// A failed write to the display.
 pub type DisplayError = InterfaceError<DeviceError<SpiError, Infallible>, Infallible>;
 
 /// Why the display did not start.
 pub type DisplayStartError = InitError<DisplayError, Infallible>;
+
+/// The hat's ST7789 panel: `mipidsi`'s `ST7789` set-up, but waiting only as long as the datasheet
+/// requires (125 ms) where `mipidsi` waits 300 ms, which was over half of the app's start-up.
+#[derive(Debug, Clone, Copy)]
+pub struct Panel;
 
 /// The hat's buttons by position, display facing you (letters printed on the board in brackets).
 #[derive(Debug, Clone, Copy)]
@@ -137,7 +152,7 @@ impl PirateAudio {
 }
 
 /// Starts the display: SPI0, chip select on GPIO 7, data/command on GPIO 9, then `mipidsi`'s
-/// ST7789 set-up (a software reset, as the hat wires no reset line; about 300 ms of waits).
+/// ST7789 set-up (a software reset, as the hat wires no reset line; about 125 ms of waits).
 /// `buffer` holds pixels between SPI writes; 512 bytes is plenty.
 ///
 /// The panel is 240×240 in the ST7789's 240×320 memory, colours inverted, in the controller's own
@@ -157,13 +172,43 @@ pub fn start_display<'buffer>(
         Err(never) => match never {},
     };
     let interface = SpiInterface::new(spi, data_command, buffer);
-    let display = Builder::new(ST7789, interface)
+    let display = Builder::new(Panel, interface)
         .display_size(DISPLAY_PIXELS, DISPLAY_PIXELS)
         .invert_colors(ColorInversion::Inverted)
         .orientation(Orientation::new().rotate(Rotation::Deg0))
         .init(timer)?;
     light_backlight();
     Ok(display)
+}
+
+impl Model for Panel {
+    type ColorFormat = <ST7789 as Model>::ColorFormat;
+    const FRAMEBUFFER_SIZE: (u16, u16) = ST7789::FRAMEBUFFER_SIZE;
+
+    /// Runs after the builder's software reset: wakes the panel and sets its orientation,
+    /// inversion and pixel format, then turns it on.
+    fn init<Delay, Bus>(
+        &mut self,
+        bus: &mut Bus,
+        delay: &mut Delay,
+        options: &ModelOptions,
+    ) -> Result<SetAddressMode, ModelInitError<Bus::Error>>
+    where
+        Delay: DelayNs,
+        Bus: Interface,
+    {
+        let address_mode = SetAddressMode::from(options);
+        delay.delay_us(RESET_WAIT_MICROS);
+        bus.write_command(ExitSleepMode)?;
+        delay.delay_us(WAKE_WAIT_MICROS);
+        bus.write_command(address_mode)?;
+        bus.write_command(SetInvertMode::new(options.invert_colors))?;
+        let format = PixelFormat::with_all(BitsPerPixel::from_rgb_color::<Self::ColorFormat>());
+        bus.write_command(SetPixelFormat::new(format))?;
+        bus.write_command(EnterNormalMode)?;
+        bus.write_command(SetDisplayOn)?;
+        Ok(address_mode)
+    }
 }
 
 /// Switches the backlight (GPIO 13, lit when high) on for good: the pin keeps its level once the

@@ -2,8 +2,8 @@
 
 Usage: deploy.py APP_IMAGE
 
-1. Open the app's USB serial port (/dev/cu.usbmodemapp*) with DTR raised, so it shows its log.
-2. Type `update` and wait for `update: ready` (the vault must be open, or not yet made).
+1. Open the app's USB serial port (/dev/cu.usbmodempass_man*) with DTR raised, so it shows its log.
+2. Type Ctrl-C (clearing anything macOS echoed back while the port opened), then `update`, and wait for `update: ready` (the vault must be open, or not yet made).
 3. Send the image (pass_man_core::image_transfer: "PMLD", length, CRC-32, then the image) and wait
    for `update: saved`: the app has written it to the SD card's app.img (the old one as app.bak).
 4. Wait for the app to restart and its port to come back.
@@ -21,7 +21,7 @@ import termios
 import time
 import zlib
 
-APP_PORTS = "/dev/cu.usbmodemapp*"
+APP_PORTS = "/dev/cu.usbmodempass_man*"
 READY_SECONDS = 10.0
 SAVED_SECONDS = 60.0
 RETURN_SECONDS = 30.0
@@ -78,7 +78,9 @@ def send_update(port, image):
     try:
         time.sleep(0.5)
         _, seen = wait_for(fd, [], 0.5, "")
-        write_all(fd, b"update\r")
+        # Ctrl-C first: until open_port made the port raw, macOS echoed the log the app sends on
+        # connecting back to it as typing (a "> " left on the line made the command "> update").
+        write_all(fd, b"\x03update\r")
         found, seen = wait_for(fd, ["update: ready", "locked", "no SD card"], READY_SECONDS, "")
         if found != "update: ready":
             print("app: did not take an update; it said:\n" + seen.strip())

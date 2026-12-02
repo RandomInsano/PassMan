@@ -47,14 +47,52 @@ pub enum MailboxError {
     StillOff,
 }
 
+/// A power-on the GPU is still working on. The GPU writes its answer into `message`, which stays
+/// borrowed (and so in place) until [`PowerRequest::finish`].
+#[derive(Debug)]
+pub struct PowerRequest<'message> {
+    message: &'message mut PropertyBuffer,
+    address: u32,
+}
+
 /// Powers `device` on and waits until it is stable.
 pub fn power_on(device: Device, clock: &impl Clock) -> Result<(), MailboxError> {
+    let mut message = PropertyBuffer::new();
+    request_power_on(device, &mut message, clock)?.finish(clock)
+}
+
+/// Asks the GPU to power `device` on and returns without waiting for it, so the ARM can do other
+/// work meanwhile (powering USB on takes the GPU about 0.5 s). No other mailbox call may be made
+/// until the request is finished: it would take the GPU's answer to this one.
+///
+/// # Errors
+/// [`MailboxError`] if the request can't be sent.
+pub fn request_power_on<'message>(
+    device: Device,
+    message: &'message mut PropertyBuffer,
+    clock: &impl Clock,
+) -> Result<PowerRequest<'message>, MailboxError> {
     let id = match device {
         Device::SdCard => 0,
         Device::Usb => 3,
     };
-    let message = exchange([TAG_SET_POWER_STATE, 8, 0, id, POWER_ON_AND_WAIT], clock)?;
-    check_power_reply(&message)
+    let address = send(
+        [TAG_SET_POWER_STATE, 8, 0, id, POWER_ON_AND_WAIT],
+        message,
+        clock,
+    )?;
+    Ok(PowerRequest { message, address })
+}
+
+impl PowerRequest<'_> {
+    /// Waits for the GPU's answer (at most a second from now).
+    ///
+    /// # Errors
+    /// [`MailboxError`] if the GPU doesn't answer, refuses, or the device is still off.
+    pub fn finish(self, clock: &impl Clock) -> Result<(), MailboxError> {
+        receive(self.address, self.message, clock)?;
+        check_power_reply(self.message)
+    }
 }
 
 /// The rate of the clock the GPU feeds the SD host controller, in Hz.
@@ -69,6 +107,18 @@ pub fn emmc_clock_hz(clock: &impl Clock) -> Result<u32, MailboxError> {
 /// Sends one tag (id, value size, request code, two value words) and returns the answered message.
 fn exchange(tag: [u32; 5], clock: &impl Clock) -> Result<PropertyBuffer, MailboxError> {
     let mut message = PropertyBuffer::new();
+    let address = send(tag, &mut message, clock)?;
+    receive(address, &message, clock)?;
+    Ok(message)
+}
+
+/// Writes one tag into `message` and hands it to the GPU; returns the address its answer will
+/// carry.
+fn send(
+    tag: [u32; 5],
+    message: &mut PropertyBuffer,
+    clock: &impl Clock,
+) -> Result<u32, MailboxError> {
     let words = [32, REQUEST].into_iter().chain(tag).chain([0]);
     for (index, word) in words.enumerate() {
         message.set(index, word);
@@ -76,11 +126,34 @@ fn exchange(tag: [u32; 5], clock: &impl Clock) -> Result<PropertyBuffer, Mailbox
     let address = message
         .bus_address()
         .ok_or(MailboxError::BufferNotAddressable)?;
-    call(address, clock)?;
-    if message.get(1) != Some(RESPONSE_OK) {
-        return Err(MailboxError::Rejected);
+    let start = clock.now_micros();
+    while mailbox::STATUS.read() & STATUS_FULL != 0 {
+        if clock.now_micros().saturating_sub(start) > REPLY_TIMEOUT_MICROS {
+            return Err(MailboxError::NoReply);
+        }
     }
-    Ok(message)
+    mailbox::WRITE.write(address | PROPERTY_CHANNEL);
+    Ok(address)
+}
+
+/// Waits for the GPU's answer to the message at bus `address`, then checks it was accepted.
+fn receive(address: u32, message: &PropertyBuffer, clock: &impl Clock) -> Result<(), MailboxError> {
+    let start = clock.now_micros();
+    loop {
+        if clock.now_micros().saturating_sub(start) > REPLY_TIMEOUT_MICROS {
+            return Err(MailboxError::NoReply);
+        }
+        if mailbox::STATUS.read() & STATUS_EMPTY == 0
+            && mailbox::READ.read() == address | PROPERTY_CHANNEL
+        {
+            break;
+        }
+    }
+    if message.get(1) == Some(RESPONSE_OK) {
+        Ok(())
+    } else {
+        Err(MailboxError::Rejected)
+    }
 }
 
 fn check_power_reply(message: &PropertyBuffer) -> Result<(), MailboxError> {
@@ -89,27 +162,5 @@ fn check_power_reply(message: &PropertyBuffer) -> Result<(), MailboxError> {
         (true, _) => Err(MailboxError::DeviceMissing),
         (false, false) => Err(MailboxError::StillOff),
         (false, true) => Ok(()),
-    }
-}
-
-/// Sends the message at bus `address` and waits for the GPU's reply to it.
-fn call(address: u32, clock: &impl Clock) -> Result<(), MailboxError> {
-    let start = clock.now_micros();
-    let timed_out = || clock.now_micros().saturating_sub(start) > REPLY_TIMEOUT_MICROS;
-    while mailbox::STATUS.read() & STATUS_FULL != 0 {
-        if timed_out() {
-            return Err(MailboxError::NoReply);
-        }
-    }
-    mailbox::WRITE.write(address | PROPERTY_CHANNEL);
-    loop {
-        if timed_out() {
-            return Err(MailboxError::NoReply);
-        }
-        if mailbox::STATUS.read() & STATUS_EMPTY == 0
-            && mailbox::READ.read() == address | PROPERTY_CHANNEL
-        {
-            return Ok(());
-        }
     }
 }

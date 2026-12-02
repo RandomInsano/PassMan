@@ -26,7 +26,7 @@ rustup component add llvm-tools --toolchain stable
 
 ## The consoles
 
-With the app running, `screen /dev/cu.usbmodemapp1 115200` shows its log since boot (up to 64 KiB) and takes
+With the app running, `screen /dev/cu.usbmodempass_man1 115200` shows its log since boot (up to 64 KiB) and takes
 the console's commands (`help` lists them). No extra wiring; works with the Pirate Audio fitted. Both consoles
 share one session.
 
@@ -64,7 +64,7 @@ old `kernel.img`, `loader.img`, `start.elf` or `fixup.dat` there.
 
 Then, with the Pi's **USB** port (the inner one, not PWR) connected to this machine:
 
-- `tools/deploy.sh` builds the app and types `update` on the running app's USB port (`/dev/cu.usbmodemapp1`),
+- `tools/deploy.sh` builds the app and types `update` on the running app's USB port (`/dev/cu.usbmodempass_man1`),
   then sends the new image. The app saves it as the card's `app.img` (the old one as `app.bak`) and restarts
   into it. The vault must be open, or not made yet: a locked app refuses updates.
 

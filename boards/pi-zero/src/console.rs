@@ -238,8 +238,8 @@ mod usb {
     }
 
     impl<'bus> UsbLink<'bus> {
-        /// The app's serial number: macOS names the port `/dev/cu.usbmodemapp1`.
-        pub const APP_SERIAL: &'static str = "app";
+        /// The app's serial number: macOS names the port `/dev/cu.usbmodempass_man1`.
+        pub const APP_SERIAL: &'static str = "pass_man";
 
         /// The app's serial port, as `serial`, and its keyboard: one composite device. The serial
         /// port's interfaces come first, so macOS still names the port after `serial`. `None` as

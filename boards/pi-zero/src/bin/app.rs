@@ -44,6 +44,17 @@ const DISPLAY_BUFFER_BYTES: usize = 512;
 
 type Entries = EntryStore<ENTRY_STORE_BYTES>;
 
+/// The mailbox message the GPU answers USB's power-on in (nothing under QEMU, which has no USB).
+#[cfg(not(feature = "qemu"))]
+type UsbPowerMessage = pass_man_pi_zero::mmio::PropertyBuffer;
+#[cfg(feature = "qemu")]
+struct UsbPowerMessage;
+/// USB's power-on, under way while the display starts.
+#[cfg(not(feature = "qemu"))]
+type UsbPower<'message> = Option<pass_man_pi_zero::mailbox::PowerRequest<'message>>;
+#[cfg(feature = "qemu")]
+type UsbPower<'message> = core::marker::PhantomData<&'message ()>;
+
 /// The entries live in `.bss`, not on the 32 KiB stack.
 static ENTRIES: Mutex<RefCell<Entries>> = Mutex::new(RefCell::new(EntryStore::new()));
 
@@ -105,6 +116,10 @@ extern "C" fn boot_main() -> ! {
     let hat = PirateAudio::init(&mut timer);
     let uart = UartConsole::new(Uart::init(&mut timer));
     let vault = VaultSession::start(timer, || watchdog.feed(HANG_TIMEOUT_MICROS));
+    // The GPU powers USB on while the display starts and the menu is drawn; nothing in between may
+    // use the mailbox.
+    let mut usb_message = UsbPowerMessage::new();
+    let usb_power = request_usb_power(&mut usb_message, &timer);
     let mut display_buffer = [0_u8; DISPLAY_BUFFER_BYTES];
     let display = start_display(&mut display_buffer, &mut timer);
     let mut board = Board {
@@ -121,7 +136,7 @@ extern "C" fn boot_main() -> ! {
     board.show_vault_state();
     log_boot_time(started_micros, board.timer.now_micros());
     start_shell();
-    start_consoles(&mut board, uart)
+    start_consoles(&mut board, uart, usb_power)
 }
 
 /// Logs how long starting took, counted from when the system timer started (power-on; whether a
@@ -558,14 +573,38 @@ impl Board<'_> {
     }
 }
 
+#[cfg(feature = "qemu")]
+impl UsbPowerMessage {
+    const fn new() -> Self {
+        Self
+    }
+}
+
+/// Asks the GPU to power USB on, without waiting for it.
+#[cfg(not(feature = "qemu"))]
+fn request_usb_power<'message>(
+    message: &'message mut UsbPowerMessage,
+    timer: &SystemTimer,
+) -> UsbPower<'message> {
+    pass_man_pi_zero::dwc2::request_power(message, timer)
+}
+
+#[cfg(feature = "qemu")]
+const fn request_usb_power<'message>(
+    _message: &'message mut UsbPowerMessage,
+    _timer: &SystemTimer,
+) -> UsbPower<'message> {
+    core::marker::PhantomData
+}
+
 /// Starts the USB link beside the UART console and runs the main loop with both. If the USB core
 /// can't be powered or isn't the expected one, the UART runs alone (the log says why).
 #[cfg(not(feature = "qemu"))]
-fn start_consoles(board: &mut Board<'_>, mut uart: UartConsole) -> ! {
+fn start_consoles(board: &mut Board<'_>, mut uart: UartConsole, usb_power: UsbPower<'_>) -> ! {
     use pass_man_pi_zero::console::UsbLink;
     use pass_man_pi_zero::dwc2::{self, Dwc2Bus};
 
-    let Some(hardware) = dwc2::start(&board.timer) else {
+    let Some(hardware) = usb_power.and_then(|power| dwc2::start(power, &board.timer)) else {
         run(board, &mut uart)
     };
     let allocator = usb_device::bus::UsbBusAllocator::new(Dwc2Bus::new(hardware));
@@ -579,7 +618,7 @@ fn start_consoles(board: &mut Board<'_>, mut uart: UartConsole) -> ! {
 }
 
 #[cfg(feature = "qemu")]
-fn start_consoles(board: &mut Board<'_>, mut uart: UartConsole) -> ! {
+fn start_consoles(board: &mut Board<'_>, mut uart: UartConsole, _usb_power: UsbPower<'_>) -> ! {
     run(board, &mut uart)
 }
 

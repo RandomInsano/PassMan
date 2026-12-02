@@ -16,7 +16,8 @@ use usb_device::bus::PollResult;
 use usb_device::endpoint::{EndpointAddress, EndpointType};
 use usb_device::{UsbDirection, UsbError};
 
-use crate::mmio::{Register, usb};
+use crate::mailbox::{self, PowerRequest};
+use crate::mmio::{PropertyBuffer, Register, usb};
 use crate::timer::SystemTimer;
 
 /// Endpoint 0 plus three: enough for a CDC-ACM serial port (one interrupt IN, one bulk pair).
@@ -200,10 +201,22 @@ pub struct Dwc2Bus {
     endpoints: Mutex<RefCell<Endpoints>>,
 }
 
-/// Powers the USB core on through the GPU mailbox and probes it, logging the outcome. `None` if
-/// either step failed; the reason is in the log.
-pub fn start(clock: &impl Clock) -> Option<Hardware> {
-    if let Err(error) = crate::mailbox::power_on(crate::mailbox::Device::Usb, clock) {
+/// Asks the GPU to power the USB core on, without waiting: the GPU takes about 0.5 s, which the
+/// caller can spend on other work (but not on other mailbox calls) before [`start`]. `None` if
+/// the request could not be sent; the reason is in the log.
+pub fn request_power<'message>(
+    message: &'message mut PropertyBuffer,
+    clock: &impl Clock,
+) -> Option<PowerRequest<'message>> {
+    mailbox::request_power_on(mailbox::Device::Usb, message, clock)
+        .inspect_err(|error| log_line!("usb: power on failed: {error:?}"))
+        .ok()
+}
+
+/// Waits for the power-on [`request_power`] asked for and probes the core, logging the outcome.
+/// `None` if either step failed; the reason is in the log.
+pub fn start(power: PowerRequest<'_>, clock: &impl Clock) -> Option<Hardware> {
+    if let Err(error) = power.finish(clock) {
         log_line!("usb: power on failed: {error:?}");
         return None;
     }
