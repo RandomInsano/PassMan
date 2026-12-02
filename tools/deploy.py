@@ -3,7 +3,7 @@
 Usage: deploy.py APP_IMAGE [--serve]
 
 1. If the app is running (/dev/cu.usbmodemapp*), send it `reboot`, so the board restarts into the
-   loader at once instead of at its next two-minute bring-up reboot.
+   loader.
 2. Wait for the loader (/dev/cu.usbmodemloader*), send the image (pass_man_core::image_transfer:
    "PMLD", length, CRC-32, then the image), and print the loader's answer. If the answer is lost,
    success is the app's port coming back.

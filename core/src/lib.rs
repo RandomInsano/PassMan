@@ -64,7 +64,6 @@
     )
 )]
 
-pub mod bring_up;
 pub mod crc32;
 pub mod debounce;
 pub mod entry_store;

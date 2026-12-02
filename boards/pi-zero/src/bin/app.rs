@@ -7,15 +7,13 @@
 //! the recovery passphrase, and a card without a vault waits for the console's `setup`.
 //!
 //! The console is UART0; on hardware the USB link runs beside it. `reboot` on either restarts the
-//! board into the loader, which is how `tools/deploy.sh` installs a new build. During bring-up the
-//! board also reboots on its own every two minutes.
+//! board into the loader, which is how `tools/deploy.sh` installs a new build.
 #![no_std]
 #![no_main]
 
 use core::cell::RefCell;
 
 use critical_section::Mutex;
-use pass_man_core::bring_up::{RebootSchedule, WatchdogAction};
 use pass_man_core::entry_store::EntryId;
 use pass_man_core::entry_store::EntryStore;
 use pass_man_core::fixed_vec::FixedVec;
@@ -60,7 +58,6 @@ struct LogTerminal;
 struct Board<'display> {
     timer: SystemTimer,
     watchdog: Watchdog,
-    schedule: RebootSchedule,
     hat: PirateAudio,
     lights: StatusLights,
     menu: QuickMenu,
@@ -97,7 +94,6 @@ extern "C" fn boot_main() -> ! {
         "\npass_man {} on Raspberry Pi Zero",
         env!("CARGO_PKG_VERSION")
     );
-    let schedule = RebootSchedule::start(&timer, RebootSchedule::DEFAULT_REBOOT_AFTER_MICROS);
     let mut lights = StatusLights::init();
     let hat = PirateAudio::init(&mut timer);
     let uart = UartConsole::new(Uart::init(&mut timer));
@@ -107,7 +103,6 @@ extern "C" fn boot_main() -> ! {
     let mut board = Board {
         timer,
         watchdog,
-        schedule,
         hat,
         lights,
         menu: QuickMenu::new(),
@@ -471,16 +466,9 @@ fn start_consoles(board: &mut Board<'_>, mut uart: UartConsole) -> ! {
     run(board, &mut uart)
 }
 
-/// The main loop: keep the watchdog fed until the bring-up reboot, service the consoles and the hat.
+/// The main loop: keep the watchdog fed, service the consoles and the hat.
 fn run(board: &mut Board<'_>, consoles: &mut impl Console) -> ! {
     loop {
-        if board.schedule.decide(&board.timer) == WatchdogAction::Reset {
-            reboot(
-                board,
-                consoles,
-                "bring-up: rebooting to fetch the latest build",
-            );
-        }
         board.watchdog.feed(HANG_TIMEOUT_MICROS);
         board.service_hat();
         board.lights.poll(&board.timer);

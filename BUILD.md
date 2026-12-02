@@ -22,7 +22,7 @@ rustup component add llvm-tools --toolchain stable
 - `cd boards/pi-zero && cargo run --release --features qemu --bin app`: boot the app in QEMU with the console on this terminal
   (Ctrl-A then X to quit). The `qemu` feature puts the console on UART0, because QEMU has no USB device
   controller, and stops the firmware from arming the watchdog to catch hangs, because QEMU resets the moment
-  it is armed. The two-minute reboot still happens. The USB driver can only be tested on hardware.
+  it is armed. The USB driver can only be tested on hardware.
 
 ## The consoles
 
@@ -65,7 +65,7 @@ Then, with the Pi's **USB** port (the inner one, not PWR) connected to this mach
 
 - `tools/deploy.sh` builds the app, asks the running app to `reboot` over its USB port
   (`/dev/cu.usbmodemapp1`), waits for the loader (`/dev/cu.usbmodemloader1`) and sends the new app. The loader
-  answers `OK` and starts it. If the app isn't reachable, power-cycle the Pi or wait for its two-minute reboot.
+  answers `OK` and starts it. If the app isn't reachable, power-cycle the Pi.
 - `tools/deploy.sh --serve` keeps sending the build at every reboot until Ctrl-C.
 - Only the app travels over USB. A change to the loader needs `loader.img` copied to the card again.
 

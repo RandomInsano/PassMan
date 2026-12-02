@@ -90,8 +90,8 @@ mechanically, add it to `clippy.toml`, the `core/src/lib.rs` lints or `ci/check-
   the MMU and data cache off. Register sources are cited in `mmio.rs`.
 - Pirate Audio pins (BCM, from pinout.xyz): buttons 5, 6, 16, 24 (20 on older boards), all active low; ST7789 on
   SPI0 with CS = CE1 (7), DC 9, backlight 13; I2S 18, 19, 21; amp enable 25. UART0 on 14/15 is free.
-- The watchdog counts 16 µs ticks in 20 bits: at most about 16.7 s. The two-minute reboot is the core's
-  `RebootSchedule`, not the hardware timeout.
+- The watchdog counts 16 µs ticks in 20 bits: at most about 16.7 s. It resets the board if the main loop stalls
+  for `HANG_TIMEOUT_MICROS` (10 s); there is no scheduled reboot (the bring-up one was removed on 2026-12-01).
 - The Pi Zero has no onboard flash: "flash" is the SD card. The card does its own wear levelling underneath;
   the vault still writes as an append-only log over a region, so an ESP32's raw NOR flash can use the same code.
 
@@ -134,8 +134,7 @@ mechanically, add it to `clippy.toml`, the `core/src/lib.rs` lints or `ci/check-
   was given, so `ci/check-boards.sh` can check the write path.
 - The vault (`vault_session.rs`) runs Argon2id (`KdfCost::DEVICE`, 8 MiB, 3 passes) with the data cache off,
   at an unmeasured speed: the watchdog is stretched to 16 s around each run and the time is logged
-  (`vault: ... took N ms`). Measure it on hardware before raising the cost; setup runs it twice. The two-minute
-  bring-up reboot locks the vault every time.
+  (`vault: ... took N ms`). Measure it on hardware before raising the cost; setup runs it twice.
 - `ci/qemu-vault-test.py` drives QEMU's console (setup, add, reboot, unlock, reveal) on a fresh card image;
   QEMU's buttons all read pressed, so the PIN path is only tested on the host and on hardware.
 - The owner allowed writes to the SD card in the Pi on 2026-12-01 (the vault lives in a file on its FAT boot
