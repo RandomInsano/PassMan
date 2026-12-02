@@ -18,6 +18,7 @@ use critical_section::Mutex;
 use pass_man_core::entry_store::EntryId;
 use pass_man_core::entry_store::EntryStore;
 use pass_man_core::fixed_vec::FixedVec;
+use pass_man_core::framebuffer::{FrameBuffer, SIDE};
 use pass_man_core::keyboard::{Report, Typing, Untypeable};
 use pass_man_core::platform::Clock;
 use pass_man_core::quick_menu::{
@@ -57,6 +58,10 @@ type UsbPower<'message> = core::marker::PhantomData<&'message ()>;
 
 /// The entries live in `.bss`, not on the 32 KiB stack.
 static ENTRIES: Mutex<RefCell<Entries>> = Mutex::new(RefCell::new(EntryStore::new()));
+
+/// The screen is drawn here first and sent to the display in one pass, so it never flickers. 112 KiB,
+/// so in `.bss` like the entries.
+static FRAME: Mutex<RefCell<FrameBuffer>> = Mutex::new(RefCell::new(FrameBuffer::BLACK));
 
 /// The console's shell holds a whole text item as it is typed, so it lives in `.bss` too.
 static SHELL: Mutex<RefCell<Shell>> = Mutex::new(RefCell::new(Shell::IDLE));
@@ -589,7 +594,14 @@ impl Board<'_> {
         let Some(display) = display.as_mut() else {
             return;
         };
-        if let Some(Err(error)) = with_entries(|entries| menu.draw(entries, display)) {
+        let sent = critical_section::with(|section| {
+            let entries = ENTRIES.borrow(section).try_borrow().ok()?;
+            let mut frame = FRAME.borrow(section).try_borrow_mut().ok()?;
+            let Ok(()) = menu.draw(&entries, &mut *frame);
+            let last = u16::try_from(SIDE.saturating_sub(1)).unwrap_or(0);
+            Some(display.set_pixels(0, 0, last, last, frame.pixels()))
+        });
+        if let Some(Err(error)) = sent {
             log_line!("display: drawing failed: {error:?}");
         }
     }

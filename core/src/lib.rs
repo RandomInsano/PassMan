@@ -69,6 +69,7 @@ pub mod crc32;
 pub mod debounce;
 pub mod entry_store;
 pub mod fixed_vec;
+pub mod framebuffer;
 pub mod image_transfer;
 pub mod keyboard;
 pub mod layout;
