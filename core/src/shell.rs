@@ -36,6 +36,7 @@ commands (N is an entry's number from list):
   edit N        change an entry
   delete N      remove an entry
   lock          lock the vault
+  wipe          erase the vault and everything in it (asks first)
   pin           set a new PIN for the device's buttons, or none
   passphrase    set a new recovery passphrase, or none
   setup         make the vault (once)
@@ -44,6 +45,10 @@ commands (N is an entry's number from list):
   reboot        restart the device
 keys: backspace erases a character, ctrl-U the line, ctrl-C abandons
 ";
+
+const WIPE_WARNING: &str = "\
+this erases the vault and every entry in it, for good (open or locked, it makes no difference).
+type the word erase to go ahead; anything else keeps it: ";
 
 /// Where the shell's output goes.
 pub trait Terminal {
@@ -75,6 +80,10 @@ pub enum Action {
     NewPassphrase,
     /// Lock the vault, then call [`Shell::board_done`] and [`Shell::set_access`].
     Lock,
+    /// Erase the vault and every entry in it, so there is no vault again, then call
+    /// [`Shell::board_done`] and [`Shell::set_access`]. The shell has already asked for
+    /// confirmation.
+    Wipe,
     /// Take new firmware from the console's next bytes, then call [`Shell::board_done`] if it
     /// fails (on success the device restarts).
     Update,
@@ -122,6 +131,8 @@ enum Mode {
     Text,
     /// Waiting for y or n before deleting the entry at this index.
     ConfirmDelete(usize),
+    /// Waiting for the word `erase` before wiping the vault.
+    ConfirmWipe,
     /// Typing a secret, not echoed.
     Secret(SecretStep),
     /// The board is acting on the secrets; typing is ignored until [`Shell::board_done`].
@@ -383,7 +394,7 @@ impl Shell {
             echo: Echo::Shown,
         };
         match self.mode {
-            Mode::Command | Mode::ConfirmDelete(_) | Mode::AwaitingBoard => {
+            Mode::Command | Mode::ConfirmDelete(_) | Mode::ConfirmWipe | Mode::AwaitingBoard => {
                 shown(&mut self.command, COMMAND_BYTES)
             }
             Mode::Secret(step) => self.draft.secret_field(step.ask),
@@ -418,6 +429,7 @@ impl Shell {
             }
             Mode::Text => return self.text_line_entered(entries, terminal),
             Mode::ConfirmDelete(index) => return self.delete_answered(index, entries, terminal),
+            Mode::ConfirmWipe => return self.wipe_answered(terminal),
             Mode::Secret(step) => return self.secret_entered(step, terminal),
             Mode::AwaitingBoard => {}
         }
@@ -515,6 +527,7 @@ impl Shell {
                 self.mode = Mode::AwaitingBoard;
                 return Action::Lock;
             }
+            ("wipe", None) => self.ask_wipe(terminal),
             ("update", None) => {
                 self.mode = Mode::AwaitingBoard;
                 return Action::Update;
@@ -571,6 +584,23 @@ impl Shell {
             let _ = write!(Out(terminal), "delete {number} {}? (y/n) ", entry.name);
             self.mode = Mode::ConfirmDelete(index);
         }
+    }
+
+    /// Asks for the word `erase`: a stronger answer than delete's y, as this cannot be undone.
+    fn ask_wipe(&mut self, terminal: &mut impl Terminal) {
+        terminal.write(WIPE_WARNING.as_bytes());
+        self.mode = Mode::ConfirmWipe;
+    }
+
+    fn wipe_answered(&mut self, terminal: &mut impl Terminal) -> Action {
+        if self.command.as_bytes().trim_ascii() == b"erase" {
+            terminal.write(b"erasing...\n");
+            self.mode = Mode::AwaitingBoard;
+            return Action::Wipe;
+        }
+        terminal.write(b"kept\n");
+        self.back_to_commands(terminal);
+        Action::Nothing
     }
 
     fn delete_answered<const BYTES: usize>(
@@ -698,9 +728,14 @@ impl Shell {
                 "new text, ending with a line holding only '.' ('.' alone keeps the old text):\n",
             ),
             (Mode::Text, None) => out.write_str("text, ending with a line holding only '.':\n"),
-            (Mode::Command | Mode::ConfirmDelete(_) | Mode::Secret(_) | Mode::AwaitingBoard, _) => {
-                out.write_str(PROMPT)
-            }
+            (
+                Mode::Command
+                | Mode::ConfirmDelete(_)
+                | Mode::ConfirmWipe
+                | Mode::Secret(_)
+                | Mode::AwaitingBoard,
+                _,
+            ) => out.write_str(PROMPT),
         };
     }
 
@@ -977,12 +1012,13 @@ const fn is_continuation(byte: u8) -> bool {
 /// Whether `verb` may run under `access`; if not, why.
 const fn allowed(access: Access, verb: &str) -> Result<(), &'static str> {
     match (access, verb.as_bytes()) {
-        (Access::NoVault, b"setup" | b"update") | (Access::Locked, b"unlock") => Ok(()),
+        (Access::NoVault, b"setup" | b"update") | (Access::Locked, b"unlock" | b"wipe") => Ok(()),
+        (Access::NoVault, b"wipe") => Err("there is no vault to erase"),
         (Access::NoVault, _) => Err("there is no vault yet: setup makes one"),
         (Access::Locked, _) => Err("locked: unlock, or enter the PIN on the device"),
         (Access::Open, b"setup" | b"unlock") => Err("the vault is open already"),
         (Access::Unsaved, b"update") => Err("there is no SD card to save firmware to"),
-        (Access::Unsaved, b"setup" | b"unlock" | b"lock" | b"pin" | b"passphrase") => {
+        (Access::Unsaved, b"setup" | b"unlock" | b"lock" | b"pin" | b"passphrase" | b"wipe") => {
             Err("there is no SD card to keep a vault on")
         }
         (Access::Open | Access::Unsaved, _) => Ok(()),
@@ -1378,6 +1414,36 @@ mod tests {
         assert_eq!(session.actions, [Action::Lock, Action::NewPin]);
         assert_eq!(session.shell.secrets().pin, b"XYXYXYXY");
         assert!(session.type_text("").is_empty());
+    }
+
+    #[test]
+    fn wipe_needs_the_word_erase_and_anything_else_keeps_the_vault() {
+        let mut session = Session::new();
+        let asked = session.type_text("wipe\r");
+        assert!(asked.contains("erases the vault and every entry"));
+        assert!(session.type_text("y\r").contains("kept"));
+        session.type_text("wipe\r");
+        assert!(session.type_text("ERASE please\r").contains("kept"));
+        assert!(session.actions.is_empty(), "nothing was asked of the board");
+        session.type_text("wipe\r");
+        assert!(session.type_text("erase\r").contains("erasing"));
+        assert_eq!(session.actions, [Action::Wipe]);
+        assert_eq!(session.type_text("ignored while the board works\r"), "");
+    }
+
+    #[test]
+    fn wipe_works_locked_and_is_refused_with_no_vault_or_no_card() {
+        let mut session = Session::new();
+        session.shell.set_access(Access::Locked);
+        session.type_text("wipe\r");
+        session.type_text("erase\r");
+        assert_eq!(session.actions, [Action::Wipe]);
+        session.shell.board_done("done", &mut session.screen);
+        session.shell.set_access(Access::NoVault);
+        assert!(session.type_text("wipe\r").contains("no vault to erase"));
+        session.shell.set_access(Access::Unsaved);
+        assert!(session.type_text("wipe\r").contains("no SD card"));
+        assert_eq!(session.actions, [Action::Wipe]);
     }
 
     #[test]

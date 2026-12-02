@@ -298,6 +298,27 @@ impl VaultSession {
         entries.clear();
     }
 
+    /// Erases the vault: drops the key, zeroes the entries and overwrites the vault file, so there
+    /// is no vault any more (as on a fresh card). Works locked or open. `tick` is called while the
+    /// 4 MiB are written, to feed the watchdog.
+    ///
+    /// # Errors
+    /// [`SessionError`] if there is no card or writing fails; the memory is cleared anyway, and
+    /// the file may be partly overwritten.
+    pub fn wipe<const BYTES: usize>(
+        &mut self,
+        entries: &mut EntryStore<BYTES>,
+        tick: impl FnMut(),
+    ) -> Result<(), SessionError> {
+        self.key = None;
+        entries.clear();
+        let card = self.card.as_ref().ok_or(SessionError::NoCard)?;
+        vault_store::erase_file(card, tick).map_err(|error| SessionError::Store(error.into()))?;
+        self.header = None;
+        self.pin_ready_at = 0;
+        Ok(())
+    }
+
     /// Seals the entry with `id` from `entries` and writes it to the card.
     ///
     /// # Errors

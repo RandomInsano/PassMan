@@ -3,7 +3,7 @@ with a passphrase and a PIN: the first boot makes it and adds a login, the secon
 passphrase, opens it with the right one and finds the login. A vault with neither: it opens by
 itself on the next boot. An update: the app image is sent over the console and saved (the caller
 compares the card's APP.IMG with it). Checks the SD driver, FAT, the vault file, the map, Argon2id,
-the sealing and the update path end to end.
+the sealing, the wipe command and the update path end to end.
 Usage: qemu-console-test.py <release dir> <flat app image> <vault card> <unprotected card>
 <update card>. Standard library only; run with python3 -I."""
 import os
@@ -38,6 +38,21 @@ SECOND_BOOT = [
     ("unlocked\n> ", "reveal 1\r"),
     ("password: s3cret\n> ", "reboot\r"),
     ("rebooting on request", None),
+]
+
+# Wiping asks first, takes only the word erase, and leaves a card with no vault.
+THIRD_BOOT = [
+    ("locked: unlock", "wipe\r"),
+    ("type the word erase", "no\r"),
+    ("kept\n> ", "wipe\r"),
+    ("type the word erase", "erase\r"),
+    ("the vault is erased; setup makes a new one", "reboot\r"),
+    ("rebooting on request", None),
+]
+
+FOURTH_BOOT = [
+    ("no vault yet: setup makes one", "list\r"),
+    ("there is no vault yet", None),
 ]
 
 
@@ -108,6 +123,8 @@ def main():
     release, flat, card, unprotected_card, update_card = sys.argv[1:6]
     boot(release, card, FIRST_BOOT)
     boot(release, card, SECOND_BOOT)
+    boot(release, card, THIRD_BOOT)
+    boot(release, card, FOURTH_BOOT)
     boot(release, unprotected_card, UNPROTECTED_FIRST_BOOT)
     boot(release, unprotected_card, UNPROTECTED_SECOND_BOOT)
     with open(flat, "rb") as image:

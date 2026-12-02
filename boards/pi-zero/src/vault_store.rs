@@ -54,17 +54,24 @@ pub enum StoreError {
 ///
 /// # Errors
 /// [`StorageError`] if the card can't be read or written.
-pub fn ensure_file(card: &Card, mut tick: impl FnMut()) -> Result<(), StorageError> {
+pub fn ensure_file(card: &Card, tick: impl FnMut()) -> Result<(), StorageError> {
     match card.open_file(FILE_NAME) {
         Ok(file) => file.close(),
-        Err(StorageError::Files(embedded_sdmmc::Error::NotFound)) => {
-            card.replace_file(FILE_NAME, FILE_BYTES, |_, block| {
-                block.fill(0xFF);
-                tick();
-            })
-        }
+        Err(StorageError::Files(embedded_sdmmc::Error::NotFound)) => erase_file(card, tick),
         Err(other) => Err(other),
     }
+}
+
+/// Writes the vault file afresh, all erased: whatever it held is overwritten (the card may keep
+/// old blocks under its own wear levelling). `tick` is called between blocks.
+///
+/// # Errors
+/// [`StorageError`] if the card can't be written; the file may then be partly overwritten.
+pub fn erase_file(card: &Card, mut tick: impl FnMut()) -> Result<(), StorageError> {
+    card.replace_file(FILE_NAME, FILE_BYTES, |_, block| {
+        block.fill(0xFF);
+        tick();
+    })
 }
 
 /// The value stored under `key`, which the map leaves somewhere in `buffer`; `None` if there is

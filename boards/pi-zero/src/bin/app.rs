@@ -282,6 +282,24 @@ impl Board<'_> {
         self.set_gate(gate);
     }
 
+    /// Erases the vault (the console's `wipe`, already confirmed) and shows what the vault allows
+    /// now: no vault, so demo mode.
+    fn wipe_vault(&mut self) {
+        let (vault, watchdog) = (&mut self.vault, &mut self.watchdog);
+        let wiped =
+            with_entries(|entries| vault.wipe(entries, || watchdog.feed(HANG_TIMEOUT_MICROS)));
+        let message = match wiped {
+            Some(Ok(())) => "the vault is erased; setup makes a new one",
+            Some(Err(error)) => {
+                log_line!("vault: not erased: {error:?}");
+                "erasing failed (see the log): the vault is locked"
+            }
+            None => "erasing failed: the entries were busy",
+        };
+        with_shell_and_entries(|shell, _| shell.board_done(message, &mut LogTerminal));
+        self.show_vault_state();
+    }
+
     /// Puts the two demo entries in the store for demo mode (nothing else can be in it: there is
     /// no vault, and the console's `setup` clears the store).
     fn load_demo_entries(&self) {
@@ -369,6 +387,7 @@ impl Board<'_> {
             Action::NewPin => self.new_secret(Secret::Pin),
             Action::NewPassphrase => self.new_secret(Secret::Passphrase),
             Action::Lock => self.lock_vault(),
+            Action::Wipe => self.wipe_vault(),
             Action::Update => self.start_update(),
             Action::Reboot | Action::Nothing => {}
         }
