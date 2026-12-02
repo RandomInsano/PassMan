@@ -5,7 +5,10 @@
 //! let go, so repeated letters register and the host never sees a held key; a shifted one presses
 //! Shift alone first, then the key with Shift, then lets the key go with Shift still down, then
 //! lets go of everything. (A host may ignore a modifier that arrives in the same report as its
-//! key, which turned capitals and symbols into lower case and digits.) Only what a US keyboard types without dead keys is
+//! key, which turned capitals and symbols into lower case and digits.) Enter and Tab are followed by
+//! a pause of [`SETTLE_REPORTS`] more all-keys-up reports: some hosts (VS Code, for one) handle
+//! those keys as commands on a slower path than letters, and at full speed the line breaks landed
+//! late, in the middle of later words. Only what a US keyboard types without dead keys is
 //! supported: printable ASCII, space, tab and newline (as Enter). [`Typing::start`] checks the whole
 //! text first, so a text is typed completely or not at all. Sans-IO: the caller sends each report
 //! and says when it went.
@@ -18,6 +21,10 @@ pub type Report = [u8; REPORT_BYTES];
 
 /// The report with every key up.
 pub const KEYS_UP: Report = [0; REPORT_BYTES];
+
+/// All-keys-up reports sent after Enter or Tab before the next key, so a host that handles those
+/// keys more slowly than letters has caught up. At one report a poll (2 ms) this is 50 ms.
+pub const SETTLE_REPORTS: usize = 25;
 
 /// The left shift bit of the modifier byte.
 const LEFT_SHIFT: u8 = 0x02;
@@ -43,6 +50,15 @@ pub struct Untypeable {
 struct KeyStroke {
     shifted: Shift,
     usage: u8,
+    after: After,
+}
+
+/// What follows a key stroke once everything is let go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum After {
+    NextKey,
+    /// [`SETTLE_REPORTS`] more all-keys-up reports first.
+    Settle,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,11 +142,22 @@ impl Typing {
     }
 }
 
+/// How many reports typing `text` takes; a character a US keyboard can't type counts as none.
+/// The host reads one report a poll, so this measures how long the typing lasts.
+pub fn report_count(text: &str) -> usize {
+    text.chars()
+        .filter_map(key_stroke)
+        .fold(0, |count, stroke| {
+            count.saturating_add(stroke.last_step().saturating_add(1))
+        })
+}
+
 impl KeyStroke {
     const fn plain(usage: u8) -> Self {
         Self {
             shifted: Shift::Up,
             usage,
+            after: After::NextKey,
         }
     }
 
@@ -138,6 +165,16 @@ impl KeyStroke {
         Self {
             shifted: Shift::Down,
             usage,
+            after: After::NextKey,
+        }
+    }
+
+    /// A plain key the host may handle more slowly than letters.
+    const fn settling(usage: u8) -> Self {
+        Self {
+            shifted: Shift::Up,
+            usage,
+            after: After::Settle,
         }
     }
 
@@ -145,20 +182,26 @@ impl KeyStroke {
     fn report_at(self, step: usize) -> Option<Report> {
         let key = |modifiers| Some([modifiers, 0, self.usage, 0, 0, 0, 0, 0]);
         let shift = Some([LEFT_SHIFT, 0, 0, 0, 0, 0, 0, 0]);
+        if step > self.last_step() {
+            return None;
+        }
         match (self.shifted, step) {
             (Shift::Up, 0) => key(0),
-            (Shift::Up, 1) | (Shift::Down, 3) => Some(KEYS_UP),
             (Shift::Down, 0 | 2) => shift,
             (Shift::Down, 1) => key(LEFT_SHIFT),
-            (Shift::Up, _) | (Shift::Down, _) => None,
+            (Shift::Up, _) | (Shift::Down, _) => Some(KEYS_UP),
         }
     }
 
-    /// The step whose report ends the stroke (everything let go).
+    /// The step whose report ends the stroke (everything let go, and any pause after it over).
     const fn last_step(self) -> usize {
-        match self.shifted {
+        let let_go = match self.shifted {
             Shift::Up => 1,
             Shift::Down => 3,
+        };
+        match self.after {
+            After::NextKey => let_go,
+            After::Settle => let_go.saturating_add(SETTLE_REPORTS),
         }
     }
 }
@@ -171,8 +214,8 @@ fn key_stroke(character: char) -> Option<KeyStroke> {
         b'A'..=b'Z' => Some(KeyStroke::shifted(offset(USAGE_A, byte, b'A')?)),
         b'1'..=b'9' => Some(KeyStroke::plain(offset(USAGE_1, byte, b'1')?)),
         b'0' => Some(KeyStroke::plain(USAGE_0)),
-        b'\n' => Some(KeyStroke::plain(USAGE_ENTER)),
-        b'\t' => Some(KeyStroke::plain(USAGE_TAB)),
+        b'\n' => Some(KeyStroke::settling(USAGE_ENTER)),
+        b'\t' => Some(KeyStroke::settling(USAGE_TAB)),
         b' ' => Some(KeyStroke::plain(USAGE_SPACE)),
         _ => symbol_key_stroke(byte),
     }
@@ -233,14 +276,45 @@ mod tests {
     #[test]
     fn a_plain_character_is_a_press_then_all_keys_up() {
         assert_eq!(
-            type_all("a\n"),
+            type_all("ab"),
             [
                 [0, 0, 0x04, 0, 0, 0, 0, 0],
                 KEYS_UP,
-                [0, 0, USAGE_ENTER, 0, 0, 0, 0, 0],
+                [0, 0, 0x05, 0, 0, 0, 0, 0],
                 KEYS_UP,
             ]
         );
+    }
+
+    #[test]
+    fn enter_and_tab_are_followed_by_a_pause_before_the_next_key() {
+        for (character, usage) in [("\n", USAGE_ENTER), ("\t", USAGE_TAB)] {
+            let text = std::format!("{character}a");
+            let reports = type_all(&text);
+            let mut expected = std::vec![[0, 0, usage, 0, 0, 0, 0, 0]];
+            expected.extend(std::iter::repeat_n(KEYS_UP, 1 + SETTLE_REPORTS));
+            expected.extend([[0, 0, 0x04, 0, 0, 0, 0, 0], KEYS_UP]);
+            assert_eq!(reports, expected, "{character:?}");
+        }
+    }
+
+    #[test]
+    fn stopping_in_a_pause_ends_after_one_all_keys_up() {
+        let text = "\nb";
+        let mut typing = Typing::start(text).unwrap();
+        typing.report_sent(text);
+        typing.report_sent(text);
+        typing.stop();
+        assert_eq!(typing.report(text), Some(KEYS_UP));
+        typing.report_sent(text);
+        assert_eq!(typing.report(text), None);
+        assert_eq!(typing.typed_bytes(), 1);
+    }
+
+    #[test]
+    fn report_count_matches_the_reports_typed() {
+        let text = "Ab\n\tc!";
+        assert_eq!(report_count(text), type_all(text).len());
     }
 
     #[test]

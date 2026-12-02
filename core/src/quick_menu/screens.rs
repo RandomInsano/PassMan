@@ -9,6 +9,7 @@ use super::{
     LOGIN_PARTS, LockNote, LoginItem, PIN_LENGTH, QuickMenu, TRIES_LEFT, View, last_first_line,
     text_rows,
 };
+use crate::keyboard;
 use crate::ui::cards::{Badge, Card, CardProgress, CardState, Icon, NoticePanel, PinEntry, Tone};
 use crate::ui::layout::{
     BODY_Y, CARD_COLUMNS, CARD_GAP, CARD_HEIGHT, LINE_PITCH, LIST_ROWS, LIST_TOP_PAD, ROW_COLUMNS,
@@ -21,9 +22,8 @@ use crate::ui::widgets::{
     ShortText, Status, TextPanel,
 };
 
-/// Characters the keyboard types in a second (a press and a release are a report each, 2 ms
-/// apart): for the text item's estimate.
-const TYPING_CHARS_PER_SECOND: usize = 250;
+/// Keyboard reports the host reads in a second (one each 2 ms poll): for the text item's estimate.
+const TYPING_REPORTS_PER_SECOND: usize = 500;
 /// What the demo notice says, a line each.
 const DEMO_NOTICE: [&str; 6] = [
     "No vault yet. Try",
@@ -467,7 +467,9 @@ impl QuickMenu {
         let shown = fill_window(&mut lines, text, view.first_line);
         let mut footer = ShortText::<40>::new();
         let characters = text.chars().count();
-        let seconds = characters.div_ceil(TYPING_CHARS_PER_SECOND).max(1);
+        let seconds = keyboard::report_count(text)
+            .div_ceil(TYPING_REPORTS_PER_SECOND)
+            .max(1);
         let _ = core::fmt::Write::write_fmt(
             &mut footer,
             format_args!("{characters} chars, about {seconds} s"),
