@@ -1,12 +1,19 @@
-//! The console's text interface: a line terminal in the style of the 1980s for listing, reading,
-//! adding, editing and deleting entries.
+//! The console's text interface: a line terminal for reading, adding, changing and deleting
+//! entries, and for the vault's secrets.
+//!
+//! It works like the device's screen: everything is numbered, and you act on the entry you are on.
+//! `list` numbers every entry; typing a number opens that entry (its password hidden) and the
+//! prompt becomes `2> `; then plain words act on it: `reveal`, `name`, `user`, `password`,
+//! `text`, `delete`. Each change asks for one thing and is saved the moment it is typed. An empty
+//! line closes the entry. `add` makes a new login or text item and opens it. A verb can also take
+//! a number (`reveal 2`) to act on another entry directly.
 //!
 //! Sans-IO: [`Shell::input`] takes one typed byte, writes the echo and any reply to a [`Terminal`],
 //! and says what the board must do. Line editing: backspace or delete erases a character, Ctrl-U
 //! the line, Ctrl-C abandons what is under way; CR, LF and CRLF each end a line once; escape
 //! sequences (arrow keys) are ignored. Passwords are never echoed. A field that is full rings the
 //! bell and takes nothing more, so nothing is ever cut short. A text item is typed line by line and
-//! ends with a line holding only `.`, as in `mail` and `ed`.
+//! ends with Ctrl-D or a line holding only `.`.
 
 use core::fmt::{self, Write};
 
@@ -16,34 +23,41 @@ use crate::entry_store::{
     AddError, Content, Entry, EntryId, EntryStore, Kind, MAX_NAME_BYTES, MAX_PASSWORD_BYTES,
     MAX_TEXT_BYTES, MAX_USERNAME_BYTES,
 };
+use crate::ui::manual::Manual;
 use crate::vault::{MIN_PASSPHRASE_BYTES, PIN_LENGTH, PIN_SYMBOLS};
 
 /// Longest command line, in bytes.
 const COMMAND_BYTES: usize = 64;
-const PROMPT: &str = "> ";
 const BELL: &[u8] = b"\x07";
 /// Back one column, blank it, back again.
 const ERASE: &[u8] = b"\x08 \x08";
 const HIDDEN_PASSWORD: &str = "********";
 
 const HELP: &str = "\
-commands (N is an entry's number from list):
-  list          every entry
-  show N        an entry, its password hidden
-  reveal N      an entry, its password shown
-  add login     a new username and password
-  add text      a new text item
-  edit N        change an entry
-  delete N      remove an entry
-  lock          lock the vault
-  wipe          erase the vault and everything in it (asks first)
-  pin           set a new PIN for the device's buttons, or none
-  passphrase    set a new recovery passphrase, or none
-  setup         make the vault (once)
-  unlock        open the vault with the recovery passphrase
-  update        install new firmware (tools/deploy.sh sends it)
-  reboot        restart the device
-keys: backspace erases a character, ctrl-U the line, ctrl-C abandons
+entries:
+  list           every entry, numbered
+  N              open entry N (its password hidden); the prompt shows N> while it is open
+  add            a new login or text item (add login, add text skip the question)
+the open entry (or name it: reveal 2, delete 2):
+  reveal         show its password
+  name           change its name
+  user           change its username (a login)
+  password       change its password (a login)
+  text           replace its text (a text item)
+  delete         remove it (asks first)
+  (empty line)   close it
+the vault:
+  setup          make the vault (once)
+  unlock         open it with the recovery passphrase
+  lock           lock it
+  pin            set a new PIN for the device's buttons, or none
+  passphrase     set a new recovery passphrase, or none
+  wipe           erase it and everything in it (asks first)
+the device:
+  guide          how to use the device's screen and buttons
+  update         install new firmware (tools/deploy.sh sends it)
+  reboot         restart
+keys: backspace erases a character, ctrl-U the line, ctrl-C abandons, ctrl-D ends a text
 ";
 
 const WIPE_WARNING: &str = "\
@@ -116,6 +130,8 @@ pub struct Secrets<'shell> {
 pub struct Shell {
     mode: Mode,
     access: Access,
+    /// The entry the console is on (an index into the store), shown in the prompt.
+    open: Option<usize>,
     command: Field<COMMAND_BYTES>,
     draft: Draft,
     filter: InputFilter,
@@ -125,10 +141,10 @@ pub struct Shell {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Command,
-    Name,
-    Username,
-    Password,
-    Text,
+    /// `add` without a kind: login or text?
+    ChooseKind,
+    /// Typing one part of the draft.
+    Typing(Part),
     /// Waiting for y or n before deleting the entry at this index.
     ConfirmDelete(usize),
     /// Waiting for the word `erase` before wiping the vault.
@@ -137,6 +153,31 @@ enum Mode {
     Secret(SecretStep),
     /// The board is acting on the secrets; typing is ignored until [`Shell::board_done`].
     AwaitingBoard,
+}
+
+/// A part of an entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Name,
+    Username,
+    Password,
+    Text,
+}
+
+/// What the draft is for: a whole new entry, asked part by part, or one part of an entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    NewEntry,
+    OnePart,
+}
+
+/// How a text was ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextEnd {
+    /// A line holding only `.`, which is not part of the text.
+    Dot,
+    /// Ctrl-D: the line typed so far is part of the text.
+    EndOfText,
 }
 
 /// Which secret is being typed, and for what.
@@ -168,10 +209,11 @@ enum Ask {
     ConfirmPin,
 }
 
-/// An entry being added or edited.
+/// An entry being added or changed.
 struct Draft {
     kind: Kind,
     target: Target,
+    scope: Scope,
     name: Field<MAX_NAME_BYTES>,
     /// The username of a login, or the text of a text item.
     body: Field<MAX_TEXT_BYTES>,
@@ -200,6 +242,7 @@ enum Typed {
     Erase,
     EraseLine,
     Cancel,
+    EndOfText,
     Ignored,
 }
 
@@ -229,7 +272,7 @@ enum Echo {
     Hidden,
 }
 
-/// Whether the password is shown by `show`.
+/// Whether opening an entry shows its password.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reveal {
     No,
@@ -302,6 +345,7 @@ impl Shell {
     pub const IDLE: Self = Self {
         mode: Mode::Command,
         access: Access::Locked,
+        open: None,
         command: Field::new(),
         draft: Draft::EMPTY,
         filter: InputFilter::Plain,
@@ -311,12 +355,13 @@ impl Shell {
     pub fn start(&mut self, terminal: &mut impl Terminal) {
         terminal.write(b"\npass_man console; type help\n");
         terminal.write(access_note(self.access).as_bytes());
-        terminal.write(PROMPT.as_bytes());
+        self.prompt(terminal);
     }
 
-    /// Sets what the console may do.
+    /// Sets what the console may do. The entries may have changed with it, so no entry stays open.
     pub fn set_access(&mut self, access: Access) {
         self.access = access;
+        self.open = None;
     }
 
     /// The secrets typed for [`Action::Setup`], [`Action::Unlock`] or [`Action::NewPin`].
@@ -355,13 +400,17 @@ impl Shell {
                 terminal.write(b"\n");
                 return self.finish_line(entries, terminal);
             }
-            Typed::Ignored => {}
+            Typed::EndOfText if self.mode == Mode::Typing(Part::Text) => {
+                terminal.write(b"\n");
+                return self.finish_text(TextEnd::EndOfText, entries, terminal);
+            }
+            Typed::EndOfText | Typed::Ignored => {}
         }
         Action::Nothing
     }
 
     fn type_byte(&mut self, byte: u8, terminal: &mut impl Terminal) {
-        let tab_allowed = self.mode == Mode::Text;
+        let tab_allowed = self.mode == Mode::Typing(Part::Text);
         let editing = self.editing();
         let accepted = (byte != b'\t' || tab_allowed) && editing.field.push(byte, editing.limit);
         match (accepted, editing.echo) {
@@ -382,7 +431,16 @@ impl Shell {
     }
 
     fn cancel(&mut self, terminal: &mut impl Terminal) {
-        terminal.write(b"^C\n");
+        let note: &[u8] = match self.mode {
+            Mode::Typing(_) => b"^C (not saved)\n",
+            Mode::Command
+            | Mode::ChooseKind
+            | Mode::ConfirmDelete(_)
+            | Mode::ConfirmWipe
+            | Mode::Secret(_)
+            | Mode::AwaitingBoard => b"^C\n",
+        };
+        terminal.write(note);
         self.back_to_commands(terminal);
     }
 
@@ -394,17 +452,19 @@ impl Shell {
             echo: Echo::Shown,
         };
         match self.mode {
-            Mode::Command | Mode::ConfirmDelete(_) | Mode::ConfirmWipe | Mode::AwaitingBoard => {
-                shown(&mut self.command, COMMAND_BYTES)
-            }
+            Mode::Command
+            | Mode::ChooseKind
+            | Mode::ConfirmDelete(_)
+            | Mode::ConfirmWipe
+            | Mode::AwaitingBoard => shown(&mut self.command, COMMAND_BYTES),
             Mode::Secret(step) => self.draft.secret_field(step.ask),
-            Mode::Name => shown(&mut self.draft.name, MAX_NAME_BYTES),
-            Mode::Username => shown(&mut self.draft.body, MAX_USERNAME_BYTES),
-            Mode::Password => Editing {
+            Mode::Typing(Part::Name) => shown(&mut self.draft.name, MAX_NAME_BYTES),
+            Mode::Typing(Part::Username) => shown(&mut self.draft.body, MAX_USERNAME_BYTES),
+            Mode::Typing(Part::Password) => Editing {
                 echo: Echo::Hidden,
                 ..shown(&mut self.draft.password, MAX_PASSWORD_BYTES)
             },
-            Mode::Text => Editing {
+            Mode::Typing(Part::Text) => Editing {
                 floor: self.draft.line_start,
                 ..shown(&mut self.draft.body, MAX_TEXT_BYTES)
             },
@@ -417,23 +477,15 @@ impl Shell {
         terminal: &mut impl Terminal,
     ) -> Action {
         match self.mode {
-            Mode::Command => return self.run_command(entries, terminal),
-            Mode::Name => self.name_entered(entries, terminal),
-            Mode::Username => {
-                self.draft.keep_if_empty(Part::Username, entries);
-                self.ask(Mode::Password, entries, terminal);
-            }
-            Mode::Password => {
-                self.draft.keep_if_empty(Part::Password, entries);
-                return self.commit(entries, terminal);
-            }
-            Mode::Text => return self.text_line_entered(entries, terminal),
-            Mode::ConfirmDelete(index) => return self.delete_answered(index, entries, terminal),
-            Mode::ConfirmWipe => return self.wipe_answered(terminal),
-            Mode::Secret(step) => return self.secret_entered(step, terminal),
-            Mode::AwaitingBoard => {}
+            Mode::Command => self.run_command(entries, terminal),
+            Mode::ChooseKind => self.kind_chosen(entries, terminal),
+            Mode::Typing(Part::Text) => self.text_line_entered(entries, terminal),
+            Mode::Typing(part) => self.part_entered(part, entries, terminal),
+            Mode::ConfirmDelete(index) => self.delete_answered(index, entries, terminal),
+            Mode::ConfirmWipe => self.wipe_answered(terminal),
+            Mode::Secret(step) => self.secret_entered(step, terminal),
+            Mode::AwaitingBoard => Action::Nothing,
         }
-        Action::Nothing
     }
 
     /// A secret was typed: checks it, then asks for the next or hands them to the board.
@@ -487,25 +539,47 @@ impl Shell {
         let text = core::str::from_utf8(typed).unwrap_or("?");
         let mut words = text.split_ascii_whitespace();
         let action = match (words.next(), words.next(), words.next()) {
-            (None, _, _) => Action::Nothing,
-            (Some("help"), None, _) => {
+            (None, _, _) => {
+                self.open = None;
+                Action::Nothing
+            }
+            (Some("help" | "?"), None, _) => {
                 terminal.write(HELP.as_bytes());
                 Action::Nothing
             }
+            (Some("guide"), None, _) => {
+                let _ = Manual::write_text(&mut Out(terminal));
+                Action::Nothing
+            }
             (Some("reboot"), None, _) => return Action::Reboot,
-            (Some(verb), argument, None) => match allowed(self.access, verb) {
-                Ok(()) => self.run_verb(verb, argument, entries, terminal),
-                Err(refusal) => {
-                    let _ = writeln!(Out(terminal), "{refusal}");
-                    Action::Nothing
-                }
-            },
+            (Some(verb), argument, None) => self.run_allowed(verb, argument, entries, terminal),
             (Some(_), _, Some(_)) => unknown(terminal),
         };
         if self.mode == Mode::Command {
-            terminal.write(PROMPT.as_bytes());
+            self.prompt(terminal);
         }
         action
+    }
+
+    /// Runs `verb` if the vault allows it; a bare number opens that entry.
+    fn run_allowed<const BYTES: usize>(
+        &mut self,
+        verb: &str,
+        argument: Option<&str>,
+        entries: &EntryStore<BYTES>,
+        terminal: &mut impl Terminal,
+    ) -> Action {
+        let (verb, argument) = match (verb.parse::<usize>(), argument) {
+            (Ok(_), None) => ("show", Some(verb)),
+            (Ok(_) | Err(_), _) => (verb, argument),
+        };
+        match allowed(self.access, verb) {
+            Ok(()) => self.run_verb(verb, argument, entries, terminal),
+            Err(refusal) => {
+                let _ = writeln!(Out(terminal), "{refusal}");
+                Action::Nothing
+            }
+        }
     }
 
     fn run_verb<const BYTES: usize>(
@@ -523,22 +597,17 @@ impl Shell {
             ("unlock", None) => self.ask_secret(Flow::Unlock.first(), terminal),
             ("pin", None) => self.ask_secret(Flow::NewPin.first(), terminal),
             ("passphrase", None) => self.ask_secret(Flow::NewPassphrase.first(), terminal),
-            ("lock", None) => {
-                self.mode = Mode::AwaitingBoard;
-                return Action::Lock;
-            }
+            ("lock" | "update", None) => return self.hand_to_board(verb),
             ("wipe", None) => self.ask_wipe(terminal),
-            ("update", None) => {
-                self.mode = Mode::AwaitingBoard;
-                return Action::Update;
-            }
-            ("list", None) => list(entries, terminal),
-            ("add", Some("login")) => self.start_add(Kind::Login, entries, terminal),
-            ("add", Some("text")) => self.start_add(Kind::Text, entries, terminal),
-            ("show", Some(number)) => show(number, Reveal::No, entries, terminal),
-            ("reveal", Some(number)) => show(number, Reveal::Yes, entries, terminal),
-            ("edit", Some(number)) => self.start_edit(number, entries, terminal),
-            ("delete", Some(number)) => self.ask_delete(number, entries, terminal),
+            ("list" | "ls", None) => list(entries, terminal),
+            ("add", kind) => self.start_add(kind, entries, terminal),
+            ("show", number) => self.open_entry(number, Reveal::No, entries, terminal),
+            ("reveal", number) => self.open_entry(number, Reveal::Yes, entries, terminal),
+            ("name", number) => self.change(Part::Name, number, entries, terminal),
+            ("user", number) => self.change(Part::Username, number, entries, terminal),
+            ("password", number) => self.change(Part::Password, number, entries, terminal),
+            ("text", number) => self.change(Part::Text, number, entries, terminal),
+            ("delete", number) => self.ask_delete(number, entries, terminal),
             _ => {
                 unknown(terminal);
             }
@@ -546,42 +615,131 @@ impl Shell {
         Action::Nothing
     }
 
+    /// `lock` or `update`: the board takes over until [`Shell::board_done`].
+    fn hand_to_board(&mut self, verb: &str) -> Action {
+        self.mode = Mode::AwaitingBoard;
+        if verb == "lock" {
+            Action::Lock
+        } else {
+            Action::Update
+        }
+    }
+
+    /// `add`, `add login` or `add text`: asks what kind when it isn't said.
     fn start_add<const BYTES: usize>(
+        &mut self,
+        kind: Option<&str>,
+        entries: &EntryStore<BYTES>,
+        terminal: &mut impl Terminal,
+    ) {
+        match kind.map(kind_named) {
+            None => self.ask(Mode::ChooseKind, entries, terminal),
+            Some(Some(kind)) => self.start_new(kind, entries, terminal),
+            Some(None) => {
+                terminal.write(b"add login, or add text\n");
+            }
+        }
+    }
+
+    fn kind_chosen<const BYTES: usize>(
+        &mut self,
+        entries: &EntryStore<BYTES>,
+        terminal: &mut impl Terminal,
+    ) -> Action {
+        let answer = core::str::from_utf8(self.command.as_bytes()).unwrap_or_default();
+        match kind_named(answer.trim()) {
+            Some(kind) => {
+                self.command.clear();
+                self.start_new(kind, entries, terminal);
+            }
+            None if answer.trim().is_empty() => self.back_to_commands(terminal),
+            None => {
+                self.command.clear();
+                self.ask(Mode::ChooseKind, entries, terminal);
+            }
+        }
+        Action::Nothing
+    }
+
+    fn start_new<const BYTES: usize>(
         &mut self,
         kind: Kind,
         entries: &EntryStore<BYTES>,
         terminal: &mut impl Terminal,
     ) {
-        self.draft.start(kind, Target::New);
-        self.ask(Mode::Name, entries, terminal);
+        self.draft.start(kind, Target::New, Scope::NewEntry);
+        self.ask(Mode::Typing(Part::Name), entries, terminal);
     }
 
-    fn start_edit<const BYTES: usize>(
+    /// Opens an entry: prints it (the password only for [`Reveal::Yes`]) and puts the console on
+    /// it.
+    fn open_entry<const BYTES: usize>(
         &mut self,
-        number: &str,
+        number: Option<&str>,
+        reveal: Reveal,
         entries: &EntryStore<BYTES>,
         terminal: &mut impl Terminal,
     ) {
-        let Some((index, entry)) = numbered(number, entries, terminal) else {
+        if let Some((index, entry)) = self.chosen(number, entries, terminal) {
+            self.open = Some(index);
+            show(index, entry, reveal, terminal);
+        }
+    }
+
+    /// Asks for one part of an entry; it is saved as soon as it is typed.
+    fn change<const BYTES: usize>(
+        &mut self,
+        part: Part,
+        number: Option<&str>,
+        entries: &EntryStore<BYTES>,
+        terminal: &mut impl Terminal,
+    ) {
+        let Some((index, entry)) = self.chosen(number, entries, terminal) else {
             return;
         };
-        let _ = writeln!(
-            Out(terminal),
-            "editing {number} {}; an empty answer keeps what is there",
-            entry.name
-        );
-        self.draft.start(entry.kind(), Target::Existing(index));
-        self.ask(Mode::Name, entries, terminal);
+        if !part.belongs_to(entry.kind()) {
+            let _ = writeln!(
+                Out(terminal),
+                "{} is a {}: it has no {}",
+                entry.name,
+                kind_label(entry.kind()),
+                part.label()
+            );
+            return;
+        }
+        self.open = Some(index);
+        self.draft.load(entry, index, part);
+        self.ask(Mode::Typing(part), entries, terminal);
+    }
+
+    /// The entry `number` names, or else the open one; says what is wrong if there is neither.
+    fn chosen<'store, const BYTES: usize>(
+        &self,
+        number: Option<&str>,
+        entries: &'store EntryStore<BYTES>,
+        terminal: &mut impl Terminal,
+    ) -> Option<(usize, Entry<'store>)> {
+        if let Some(number) = number {
+            return numbered(number, entries, terminal);
+        }
+        let open = self
+            .open
+            .and_then(|index| Some((index, entries.nth(index)?)));
+        if open.is_none() {
+            terminal.write(b"which entry? type its number first (list shows them)\n");
+        }
+        open
     }
 
     fn ask_delete<const BYTES: usize>(
         &mut self,
-        number: &str,
+        number: Option<&str>,
         entries: &EntryStore<BYTES>,
         terminal: &mut impl Terminal,
     ) {
-        if let Some((index, entry)) = numbered(number, entries, terminal) {
-            let _ = write!(Out(terminal), "delete {number} {}? (y/n) ", entry.name);
+        if let Some((index, entry)) = self.chosen(number, entries, terminal) {
+            let shown = index.saturating_add(1);
+            let _ = write!(Out(terminal), "delete {shown} {}? (y/n) ", entry.name);
             self.mode = Mode::ConfirmDelete(index);
         }
     }
@@ -614,6 +772,7 @@ impl Shell {
         let action = match confirmed.then(|| entries.remove(index)) {
             Some(Ok(id)) => {
                 terminal.write(b"deleted\n");
+                self.open = None;
                 Action::Removed(id)
             }
             Some(Err(error)) => {
@@ -629,22 +788,38 @@ impl Shell {
         action
     }
 
-    fn name_entered<const BYTES: usize>(
+    /// A name, username or password was typed. A new entry goes on to its next part; a change to
+    /// one part is saved at once (an empty answer leaves it as it was).
+    fn part_entered<const BYTES: usize>(
         &mut self,
-        entries: &EntryStore<BYTES>,
+        part: Part,
+        entries: &mut EntryStore<BYTES>,
         terminal: &mut impl Terminal,
-    ) {
-        self.draft.keep_if_empty(Part::Name, entries);
-        if self.draft.name.length == 0 {
-            terminal.write(b"a name is needed\n");
-            self.ask(Mode::Name, entries, terminal);
-            return;
+    ) -> Action {
+        let empty = self.draft.is_empty(part);
+        match (self.draft.scope, part) {
+            (Scope::OnePart, _) if empty => self.unchanged(terminal),
+            (Scope::OnePart, _) | (Scope::NewEntry, Part::Password | Part::Text) => {
+                self.commit(entries, terminal)
+            }
+            (Scope::NewEntry, Part::Name) if empty => {
+                terminal.write(b"a name is needed\n");
+                self.ask(Mode::Typing(Part::Name), entries, terminal);
+                Action::Nothing
+            }
+            (Scope::NewEntry, Part::Name) => {
+                let next = match self.draft.kind {
+                    Kind::Login => Part::Username,
+                    Kind::Text => Part::Text,
+                };
+                self.ask(Mode::Typing(next), entries, terminal);
+                Action::Nothing
+            }
+            (Scope::NewEntry, Part::Username) => {
+                self.ask(Mode::Typing(Part::Password), entries, terminal);
+                Action::Nothing
+            }
         }
-        let next = match self.draft.kind {
-            Kind::Login => Mode::Username,
-            Kind::Text => Mode::Text,
-        };
-        self.ask(next, entries, terminal);
     }
 
     /// A line of text ended: a lone `.` finishes it, anything else starts the next line.
@@ -660,18 +835,40 @@ impl Shell {
             .get(draft.line_start..)
             .unwrap_or_default();
         if line == b"." {
-            draft.body.truncate(draft.line_start);
-            draft.keep_if_empty(Part::Text, entries);
-            return self.commit(entries, terminal);
+            return self.finish_text(TextEnd::Dot, entries, terminal);
         }
         if draft.body.push(b'\n', MAX_TEXT_BYTES) {
             draft.line_start = draft.body.length;
         } else {
-            terminal.write(b"the text is full; end it with a line holding only '.'\n");
+            terminal.write(b"the text is full; end it with ctrl-D\n");
         }
         Action::Nothing
     }
 
+    /// The text is complete: saves it (a change to an existing text left empty keeps the old
+    /// one).
+    fn finish_text<const BYTES: usize>(
+        &mut self,
+        end: TextEnd,
+        entries: &mut EntryStore<BYTES>,
+        terminal: &mut impl Terminal,
+    ) -> Action {
+        if end == TextEnd::Dot {
+            self.draft.body.truncate(self.draft.line_start);
+        }
+        if self.draft.scope == Scope::OnePart && self.draft.body.length == 0 {
+            return self.unchanged(terminal);
+        }
+        self.commit(entries, terminal)
+    }
+
+    fn unchanged(&mut self, terminal: &mut impl Terminal) -> Action {
+        terminal.write(b"unchanged\n");
+        self.back_to_commands(terminal);
+        Action::Nothing
+    }
+
+    /// Saves the draft and puts the console on the entry.
     fn commit<const BYTES: usize>(
         &mut self,
         entries: &mut EntryStore<BYTES>,
@@ -690,7 +887,10 @@ impl Shell {
         };
         let action = match result {
             Ok(id) => {
-                terminal.write(b"saved\n");
+                self.open = entries.position_of(id);
+                let number = self.open.map_or(0, |index| index.saturating_add(1));
+                let name = self.draft.name.as_str().unwrap_or_default();
+                let _ = writeln!(Out(terminal), "saved {number} {name}");
                 Action::Saved(id)
             }
             Err(error) => {
@@ -710,40 +910,38 @@ impl Shell {
         terminal: &mut impl Terminal,
     ) {
         self.mode = mode;
-        let current = match self.draft.target {
-            Target::Existing(index) => entries.nth(index),
-            Target::New => None,
-        };
-        let mut out = Out(terminal);
-        let _ = match (mode, current.map(|entry| (entry.name, entry.content))) {
-            (Mode::Name, Some((name, _))) => write!(out, "name [{name}]: "),
-            (Mode::Name, None) => write!(out, "name: "),
-            (Mode::Username, Some((_, Content::Login { username, .. }))) => {
-                write!(out, "user [{username}]: ")
+        match mode {
+            Mode::ChooseKind => terminal.write(b"login or text? (l/t, empty for neither) "),
+            Mode::Typing(part) => {
+                let current = match self.draft.target {
+                    Target::Existing(index) => entries.nth(index),
+                    Target::New => None,
+                };
+                ask_part(part, current, terminal);
             }
-            (Mode::Username, _) => write!(out, "user: "),
-            (Mode::Password, Some(_)) => write!(out, "password (not shown; empty keeps it): "),
-            (Mode::Password, None) => write!(out, "password (not shown): "),
-            (Mode::Text, Some(_)) => out.write_str(
-                "new text, ending with a line holding only '.' ('.' alone keeps the old text):\n",
-            ),
-            (Mode::Text, None) => out.write_str("text, ending with a line holding only '.':\n"),
-            (
-                Mode::Command
-                | Mode::ConfirmDelete(_)
-                | Mode::ConfirmWipe
-                | Mode::Secret(_)
-                | Mode::AwaitingBoard,
-                _,
-            ) => out.write_str(PROMPT),
-        };
+            Mode::Command
+            | Mode::ConfirmDelete(_)
+            | Mode::ConfirmWipe
+            | Mode::Secret(_)
+            | Mode::AwaitingBoard => {}
+        }
+    }
+
+    /// `> `, or `2> ` while entry 2 is open.
+    fn prompt(&self, terminal: &mut impl Terminal) {
+        match self.open {
+            Some(index) => {
+                let _ = write!(Out(terminal), "{}> ", index.saturating_add(1));
+            }
+            None => terminal.write(b"> "),
+        }
     }
 
     fn back_to_commands(&mut self, terminal: &mut impl Terminal) {
         self.draft.clear();
         self.command.clear();
         self.mode = Mode::Command;
-        terminal.write(PROMPT.as_bytes());
+        self.prompt(terminal);
     }
 }
 
@@ -760,33 +958,66 @@ impl fmt::Debug for Shell {
         formatter
             .debug_struct("Shell")
             .field("mode", &self.mode)
+            .field("open", &self.open)
             .finish_non_exhaustive()
     }
 }
 
-/// A part of a draft that an empty answer keeps from the entry being edited.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Part {
-    Name,
-    Username,
-    Password,
-    Text,
+impl Part {
+    /// Whether an entry of `kind` has this part.
+    const fn belongs_to(self, kind: Kind) -> bool {
+        matches!(
+            (self, kind),
+            (Self::Name, _)
+                | (Self::Username | Self::Password, Kind::Login)
+                | (Self::Text, Kind::Text)
+        )
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Username => "username",
+            Self::Password => "password",
+            Self::Text => "text",
+        }
+    }
 }
 
 impl Draft {
     const EMPTY: Self = Self {
         kind: Kind::Login,
         target: Target::New,
+        scope: Scope::NewEntry,
         name: Field::new(),
         body: Field::new(),
         password: Field::new(),
         line_start: 0,
     };
 
-    fn start(&mut self, kind: Kind, target: Target) {
+    fn start(&mut self, kind: Kind, target: Target, scope: Scope) {
         self.clear();
         self.kind = kind;
         self.target = target;
+        self.scope = scope;
+    }
+
+    /// Starts a change to `part` of `entry` (at `index`): every other part is copied as it is.
+    fn load(&mut self, entry: Entry<'_>, index: usize, part: Part) {
+        self.start(entry.kind(), Target::Existing(index), Scope::OnePart);
+        fill(&mut self.name, entry.name);
+        match entry.content {
+            Content::Login { username, password } => {
+                fill(&mut self.body, username);
+                fill(&mut self.password, password);
+            }
+            Content::Text(text) => fill(&mut self.body, text),
+        }
+        match part {
+            Part::Name => self.name.clear(),
+            Part::Username | Part::Text => self.body.clear(),
+            Part::Password => self.password.clear(),
+        }
     }
 
     fn clear(&mut self) {
@@ -795,29 +1026,15 @@ impl Draft {
         self.password.clear();
         self.line_start = 0;
         self.target = Target::New;
+        self.scope = Scope::NewEntry;
     }
 
-    /// When editing and `part` was left empty, copies it from the entry being edited.
-    fn keep_if_empty<const BYTES: usize>(&mut self, part: Part, entries: &EntryStore<BYTES>) {
-        let Target::Existing(index) = self.target else {
-            return;
-        };
-        let Some(entry) = entries.nth(index) else {
-            return;
-        };
-        let (field, current): (&mut dyn LineEdit, &str) = match (part, entry.content) {
-            (Part::Name, _) if self.name.length == 0 => (&mut self.name, entry.name),
-            (Part::Username, Content::Login { username, .. }) if self.body.length == 0 => {
-                (&mut self.body, username)
-            }
-            (Part::Password, Content::Login { password, .. }) if self.password.length == 0 => {
-                (&mut self.password, password)
-            }
-            (Part::Text, Content::Text(text)) if self.body.length == 0 => (&mut self.body, text),
-            (Part::Name | Part::Username | Part::Password | Part::Text, _) => return,
-        };
-        for &byte in current.as_bytes() {
-            field.push(byte, usize::MAX);
+    /// Whether `part` was left empty.
+    fn is_empty(&self, part: Part) -> bool {
+        match part {
+            Part::Name => self.name.length == 0,
+            Part::Username | Part::Text => self.body.length == 0,
+            Part::Password => self.password.length == 0,
         }
     }
 
@@ -988,6 +1205,7 @@ impl InputFilter {
             (_, 0x08 | 0x7F) => (Self::Plain, Typed::Erase),
             (_, 0x15) => (Self::Plain, Typed::EraseLine),
             (_, 0x03) => (Self::Plain, Typed::Cancel),
+            (_, 0x04) => (Self::Plain, Typed::EndOfText),
             (_, b'\t') => (Self::Plain, Typed::Byte(b'\t')),
             (_, 0x00..=0x1F) => (Self::Plain, Typed::Ignored),
             (_, byte) => (Self::Plain, Typed::Byte(byte)),
@@ -1004,9 +1222,46 @@ impl<Output: Terminal> Write for Out<'_, Output> {
     }
 }
 
+/// Asks for `part`: of a new entry, or (showing what it holds now) of `current`.
+fn ask_part(part: Part, current: Option<Entry<'_>>, terminal: &mut impl Terminal) {
+    let mut out = Out(terminal);
+    let _ = match (part, current.map(|entry| (entry.name, entry.content))) {
+        (Part::Name, Some((name, _))) => write!(out, "name [{name}]: "),
+        (Part::Name, None) => write!(out, "name: "),
+        (Part::Username, Some((_, Content::Login { username, .. }))) => {
+            write!(out, "user [{username}]: ")
+        }
+        (Part::Username, _) => write!(out, "user: "),
+        (Part::Password, Some(_)) => write!(out, "new password (not shown; empty keeps it): "),
+        (Part::Password, None) => write!(out, "password (not shown): "),
+        (Part::Text, Some(_)) => out.write_str(
+            "new text, ending with ctrl-D or a line holding only '.' (empty keeps it):\n",
+        ),
+        (Part::Text, None) => {
+            out.write_str("text, ending with ctrl-D or a line holding only '.':\n")
+        }
+    };
+}
+
+/// Copies `text` into `field`, all of it (it came from the store, so it fits).
+fn fill<const CAPACITY: usize>(field: &mut Field<CAPACITY>, text: &str) {
+    for &byte in text.as_bytes() {
+        field.push(byte, usize::MAX);
+    }
+}
+
 /// Whether `byte` continues a UTF-8 character rather than starting one.
 const fn is_continuation(byte: u8) -> bool {
     byte & 0b1100_0000 == 0b1000_0000
+}
+
+/// The kind `word` names: `login` or `l`, `text` or `t`.
+fn kind_named(word: &str) -> Option<Kind> {
+    match word {
+        "login" | "l" => Some(Kind::Login),
+        "text" | "t" => Some(Kind::Text),
+        _ => None,
+    }
 }
 
 /// Whether `verb` may run under `access`; if not, why.
@@ -1042,7 +1297,8 @@ fn unknown(terminal: &mut impl Terminal) -> Action {
 
 fn list<const BYTES: usize>(entries: &EntryStore<BYTES>, terminal: &mut impl Terminal) {
     if entries.is_empty() {
-        terminal.write(b"no entries; add login or add text makes one\n");
+        terminal.write(b"no entries yet; add makes one\n");
+        return;
     }
     let mut out = Out(terminal);
     for (index, entry) in entries.entries().enumerate() {
@@ -1054,30 +1310,36 @@ fn list<const BYTES: usize>(entries: &EntryStore<BYTES>, terminal: &mut impl Ter
             entry.name
         );
     }
+    let _ = out.write_str("type a number to open one\n");
 }
 
-fn show<const BYTES: usize>(
-    number: &str,
-    reveal: Reveal,
-    entries: &EntryStore<BYTES>,
-    terminal: &mut impl Terminal,
-) {
-    let Some((_, entry)) = numbered(number, entries, terminal) else {
-        return;
-    };
+/// Prints the entry at `index`, with what can be done to it.
+fn show(index: usize, entry: Entry<'_>, reveal: Reveal, terminal: &mut impl Terminal) {
+    let number = index.saturating_add(1);
     let mut out = Out(terminal);
-    let _ = writeln!(out, "{number}  {}", entry.name);
+    let _ = writeln!(
+        out,
+        "{number}  {}  ({})",
+        entry.name,
+        kind_label(entry.kind())
+    );
     let _ = match (entry.content, reveal) {
         (Content::Login { username, password }, Reveal::Yes) => {
-            writeln!(out, "  user: {username}\n  password: {password}")
+            writeln!(out, "   user      {username}\n   password  {password}")
         }
-        (Content::Login { username, .. }, Reveal::No) => writeln!(
-            out,
-            "  user: {username}\n  password: {HIDDEN_PASSWORD} (reveal {number} shows it)"
-        ),
+        (Content::Login { username, .. }, Reveal::No) => {
+            writeln!(
+                out,
+                "   user      {username}\n   password  {HIDDEN_PASSWORD}"
+            )
+        }
         (Content::Text(text), _) if text.ends_with('\n') || text.is_empty() => out.write_str(text),
         (Content::Text(text), _) => writeln!(out, "{text}"),
     };
+    let _ = out.write_str(match entry.kind() {
+        Kind::Login => "(reveal, user, password, name, delete; empty line closes)\n",
+        Kind::Text => "(text, name, delete; empty line closes)\n",
+    });
 }
 
 /// The entry numbered `number` (from 1) and its index; says so if there is none.
@@ -1173,37 +1435,53 @@ mod tests {
     }
 
     #[test]
-    fn list_numbers_every_entry_with_its_kind() {
+    fn list_numbers_every_entry_and_says_how_to_open_one() {
         let mut session = Session::new();
         let shown = session.type_text("list\r");
         assert!(shown.starts_with("list\n  1  login  Example\n"));
         assert!(shown.contains("  4  text   Typing test\n"));
-        assert!(shown.ends_with("> "));
+        assert!(shown.ends_with("type a number to open one\n> "));
     }
 
     #[test]
-    fn show_hides_the_password_and_reveal_shows_it() {
+    fn a_number_opens_the_entry_with_its_password_hidden() {
         let mut session = Session::new();
-        let shown = session.type_text("show 1\r");
-        assert!(shown.contains("user: hello\n  password: ********"));
+        let shown = session.type_text("1\r");
+        assert!(shown.contains("1  Example  (login)\n   user      hello\n   password  ********\n"));
         assert!(!shown.contains("world"));
         assert!(
-            session
-                .type_text("reveal 1\r")
-                .contains("password: world\n")
+            shown.ends_with("empty line closes)\n1> "),
+            "the prompt names the entry"
         );
-        assert!(
-            session
-                .type_text("show 5\r")
-                .contains("eggs\nflour\nmilk\n> ")
-        );
+        let shown = session.type_text("5\r");
+        assert!(shown.contains("eggs\nflour\nmilk\n(text, name, delete"));
+        assert!(shown.ends_with("5> "));
     }
 
     #[test]
-    fn adding_a_login_asks_each_field_and_never_echoes_the_password() {
+    fn reveal_acts_on_the_open_entry_or_the_one_named() {
+        let mut session = Session::new();
+        assert!(session.type_text("reveal\r").contains("which entry?"));
+        session.type_text("1\r");
+        assert!(session.type_text("reveal\r").contains("password  world\n"));
+        let shown = session.type_text("reveal 2\r");
+        assert!(shown.contains("password  correct-horse-battery-staple"));
+        assert!(shown.ends_with("2> "), "naming an entry opens it");
+    }
+
+    #[test]
+    fn an_empty_line_closes_the_entry() {
+        let mut session = Session::new();
+        session.type_text("2\r");
+        assert_eq!(session.type_text("\r"), "\n> ");
+        assert!(session.type_text("delete\r").contains("which entry?"));
+    }
+
+    #[test]
+    fn adding_a_login_asks_each_part_saves_it_and_opens_it() {
         let mut session = Session::new();
         let shown = session.type_text("add login\rBank\rme\rs3cret\r");
-        assert!(shown.contains("name: Bank\nuser: me\npassword (not shown): \nsaved\n> "));
+        assert!(shown.contains("name: Bank\nuser: me\npassword (not shown): \nsaved 6 Bank\n6> "));
         assert!(!shown.contains("s3cret"));
         assert_eq!(session.actions, [Action::Saved(EntryId(21))]);
         assert_eq!(
@@ -1213,43 +1491,124 @@ mod tests {
     }
 
     #[test]
-    fn a_text_ends_at_a_line_holding_only_a_dot() {
+    fn add_alone_asks_login_or_text() {
+        let mut session = Session::new();
+        let asked = session.type_text("add\r");
+        assert!(asked.ends_with("login or text? (l/t, empty for neither) "));
+        assert!(
+            session
+                .type_text("maybe\r")
+                .ends_with("login or text? (l/t, empty for neither) ")
+        );
+        assert!(session.type_text("t\r").ends_with("name: "));
+        session.type_text("Note\rhello\r.\r");
+        assert_eq!(session.entries.nth(5), Some(Entry::text("Note", "hello\n")));
+        session.type_text("\radd\r");
+        assert_eq!(session.type_text("\r"), "\n> ", "an empty answer gives up");
+    }
+
+    #[test]
+    fn a_text_ends_at_a_lone_dot_or_ctrl_d_and_keeps_its_blank_lines() {
         let mut session = Session::new();
         session.type_text("add text\r\nLetter\r\nDear you,\r\n\tthanks.\r\n\r\n.\r\n");
         assert_eq!(
             session.entries.nth(5),
             Some(Entry::text("Letter", "Dear you,\n\tthanks.\n\n"))
         );
+        let shown = session.type_text("add text\rPasted\rfirst\r\rlast line\x04");
+        assert!(shown.ends_with("saved 7 Pasted\n7> "));
+        assert_eq!(
+            session.entries.nth(6),
+            Some(Entry::text("Pasted", "first\n\nlast line"))
+        );
     }
 
     #[test]
-    fn editing_keeps_what_an_empty_answer_leaves() {
+    fn changing_one_part_asks_only_for_it_and_saves_at_once() {
         let mut session = Session::new();
-        let shown = session.type_text("edit 1\r\ruser2\r\r");
-        assert!(shown.contains("name [Example]: \nuser [hello]: user2\n"));
+        session.type_text("1\r");
+        let shown = session.type_text("password\rnew secret\r");
+        assert!(shown.starts_with(
+            "password\nnew password (not shown; empty keeps it): \nsaved 1 Example\n1> "
+        ));
+        assert!(!shown.contains("new secret"));
         assert_eq!(
             session.entries.nth(0),
-            Some(Entry::login("Example", "user2", "world"))
+            Some(Entry::login("Example", "hello", "new secret"))
         );
-        session.type_text("edit 5\rGroceries\r.\r");
+        session.type_text("user\rme@example.com\rname\rMy mail\r");
+        assert_eq!(
+            session.entries.nth(0),
+            Some(Entry::login("My mail", "me@example.com", "new secret"))
+        );
+        assert_eq!(session.actions.len(), 3, "each change is saved");
+    }
+
+    #[test]
+    fn an_empty_answer_leaves_a_part_unchanged() {
+        let mut session = Session::new();
+        let shown = session.type_text("1\rpassword\r\r");
+        assert!(shown.contains("unchanged\n1> "));
+        assert!(session.type_text("user 1\r").contains("user [hello]: "));
+        session.type_text("\r");
+        assert_eq!(
+            session.entries.nth(0),
+            Some(Entry::login("Example", "hello", "world"))
+        );
+        assert!(session.actions.is_empty());
+    }
+
+    #[test]
+    fn a_text_item_takes_new_text_and_has_no_password() {
+        let mut session = Session::new();
+        session.type_text("5\r");
+        assert!(
+            session
+                .type_text("password\r")
+                .contains("Shopping list is a text: it has no password")
+        );
+        session.type_text("text\rbread\rbutter\r.\r");
         assert_eq!(
             session.entries.nth(4),
-            Some(Entry::text("Groceries", "eggs\nflour\nmilk\n"))
+            Some(Entry::text("Shopping list", "bread\nbutter\n"))
+        );
+        session.type_text("text 5\r.\r");
+        assert_eq!(
+            session.entries.nth(4).unwrap().content,
+            Content::Text("bread\nbutter\n")
         );
     }
 
     #[test]
-    fn delete_asks_first() {
+    fn delete_asks_first_and_closes_the_entry() {
         let mut session = Session::new();
+        session.type_text("2\r");
         assert!(
             session
-                .type_text("delete 2\rn\r")
-                .contains("delete 2 Mail? (y/n) n\nkept\n")
+                .type_text("delete\rn\r")
+                .contains("delete 2 Mail? (y/n) n\nkept\n2> ")
         );
         assert_eq!(session.entries.len(), 5);
-        session.type_text("delete 2\ry\r");
+        assert!(session.type_text("delete\ry\r").ends_with("deleted\n> "));
         assert_eq!(session.entries.len(), 4);
         assert_eq!(session.actions, [Action::Removed(EntryId(17))]);
+    }
+
+    #[test]
+    fn a_new_vault_state_closes_the_entry() {
+        let mut session = Session::new();
+        session.type_text("1\r");
+        session.shell.set_access(Access::Open);
+        assert_eq!(session.type_text("\r"), "\n> ");
+    }
+
+    #[test]
+    fn the_guide_prints_the_device_manual() {
+        let mut session = Session::new();
+        session.shell.set_access(Access::Locked);
+        let shown = session.type_text("guide\r");
+        assert!(shown.contains("The buttons") && shown.contains("[Y]"));
+        assert!(session.type_text("help\r").contains("guide"));
     }
 
     #[test]
@@ -1258,7 +1617,7 @@ mod tests {
         let shown = session.type_text("lisx\x7ft\r");
         assert!(shown.starts_with("lisx\x08 \x08t\n  1"));
         let shown = session.type_text("junk\x15help\r");
-        assert!(shown.contains("commands"));
+        assert!(shown.contains("entries:"));
         assert_eq!(shown.matches("\x08 \x08").count(), 4);
     }
 
@@ -1270,12 +1629,18 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_c_abandons_an_entry_half_typed() {
+    fn ctrl_c_abandons_an_entry_half_typed_and_says_it_was_not_saved() {
         let mut session = Session::new();
         let shown = session.type_text("add login\rHalf\ruser\x03");
-        assert!(shown.ends_with("^C\n> "));
+        assert!(shown.ends_with("^C (not saved)\n> "));
         assert_eq!(session.entries.len(), 5);
         assert!(session.shell.draft.body.bytes.iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn ctrl_d_outside_a_text_is_ignored() {
+        let mut session = Session::new();
+        assert_eq!(session.type_text("li\x04st\r").lines().next(), Some("list"));
     }
 
     #[test]
@@ -1303,8 +1668,13 @@ mod tests {
                 .type_text("frobnicate\r")
                 .contains("unknown command; type help")
         );
-        assert!(session.type_text("show 9\r").contains("no entry 9"));
+        assert!(session.type_text("9\r").contains("no entry 9"));
         assert!(session.type_text("show x\r").contains("no entry x"));
+        assert!(
+            session
+                .type_text("add pet\r")
+                .contains("add login, or add text")
+        );
         assert!(session.type_text("\r").ends_with("\n> "));
     }
 
@@ -1398,7 +1768,7 @@ mod tests {
     fn locked_allows_only_unlock_and_hands_over_the_passphrase() {
         let mut session = Session::new();
         session.shell.set_access(Access::Locked);
-        assert!(session.type_text("show 1\r").contains("locked: unlock"));
+        assert!(session.type_text("1\r").contains("locked: unlock"));
         session.type_text("unlock\rmy passphrase here\r");
         assert_eq!(session.actions, [Action::Unlock]);
         assert_eq!(session.shell.secrets().passphrase, b"my passphrase here");
@@ -1488,5 +1858,7 @@ mod tests {
         let mut session = Session::new();
         let shown = session.type_text("add text\r\r");
         assert!(shown.ends_with("a name is needed\nname: "));
+        let shown = session.type_text("\x03");
+        assert!(shown.contains("not saved"));
     }
 }

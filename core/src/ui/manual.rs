@@ -73,6 +73,14 @@ const fn at(top: i32, block: Block) -> Placed {
     Placed { top, block }
 }
 
+/// The diagram for a console: the buttons sit at the screen's corners.
+const DIAGRAM_TEXT: &str = "\
+  [A] up              open [X]
+         the corners
+       are the buttons
+  [B] down            back [Y]
+";
+
 /// Everything in the guide, top to bottom.
 const BLOCKS: [Placed; 19] = [
     at(10, Block::Heading("The buttons")),
@@ -141,6 +149,23 @@ impl Manual {
             usize::try_from(viewed).unwrap_or(0),
             usize::try_from(DOCUMENT_HEIGHT).unwrap_or(0),
         )
+    }
+
+    /// Writes the whole guide as plain text, for the console: the same words as the screen, the
+    /// buttons' diagram drawn with letters.
+    ///
+    /// # Errors
+    /// Whatever `out` reports.
+    pub fn write_text(out: &mut impl core::fmt::Write) -> core::fmt::Result {
+        for placed in &BLOCKS {
+            match placed.block {
+                Block::Heading(text) => writeln!(out, "\n{text}")?,
+                Block::Line(text) => writeln!(out, "  {text}")?,
+                Block::Step(number, text) => writeln!(out, "    {number}. {text}")?,
+                Block::Diagram => out.write_str(DIAGRAM_TEXT)?,
+            }
+        }
+        Ok(())
     }
 
     /// Paints the part of the guide in the window.
@@ -442,6 +467,24 @@ mod tests {
             (600, 600)
         );
         assert_eq!(Manual::START.seen(), (166, 600));
+    }
+
+    #[test]
+    fn the_guide_as_text_has_every_heading_step_and_letter() {
+        let mut text = std::string::String::new();
+        Manual::write_text(&mut text).unwrap();
+        for words in [
+            "The buttons",
+            "Logins",
+            "Text items",
+            "Locking up",
+            "3. types password",
+        ] {
+            assert!(text.contains(words), "{words}");
+        }
+        for letter in ["[A]", "[B]", "[X]", "[Y]"] {
+            assert!(text.contains(letter));
+        }
     }
 
     #[test]

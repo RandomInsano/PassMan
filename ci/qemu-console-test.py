@@ -26,7 +26,7 @@ FIRST_BOOT = [
     ("name: ", "Bank\r"),
     ("user: ", "me\r"),
     ("password (not shown): ", "s3cret\r"),
-    ("saved\n> ", "reboot\r"),
+    ("saved 1 Bank\n1> ", "reboot\r"),
     ("rebooting on request", None),
 ]
 
@@ -36,7 +36,7 @@ SECOND_BOOT = [
     ("wrong passphrase\n> ", "unlock\r"),
     ("passphrase (not shown): ", "correct horse battery\r"),
     ("unlocked\n> ", "reveal 1\r"),
-    ("password: s3cret\n> ", "reboot\r"),
+    ("password  s3cret\n", "reboot\r"),
     ("rebooting on request", None),
 ]
 
@@ -46,13 +46,24 @@ THIRD_BOOT = [
     ("type the word erase", "no\r"),
     ("kept\n> ", "wipe\r"),
     ("type the word erase", "erase\r"),
-    ("the vault is erased; setup makes a new one", "reboot\r"),
+    ("the vault is erased; setup makes a new one", "setup\r"),
+    ("passphrase: 12 characters", "\r"),
+    ("PIN:", "\r"),
+    ("the vault is made and open\n> ", "add text\r"),
+    ("name: ", "After wipe\r"),
+    ("'.':\n", "first line\r"),
+    ("", "\r"),
+    ("", "third line\r"),
+    ("", ".\r"),
+    ("saved 1 After wipe\n1> ", "reboot\r"),
     ("rebooting on request", None),
 ]
 
 FOURTH_BOOT = [
-    ("no vault yet: setup makes one", "list\r"),
-    ("there is no vault yet", None),
+    ("vault: opened (it has no secret); 1 entries", None),
+    ("> ", "show 1\r"),
+    ("first line\n\nthird line\n(text", "reboot\r"),
+    ("rebooting on request", None),
 ]
 
 
@@ -64,14 +75,14 @@ UNPROTECTED_FIRST_BOOT = [
     ("name: ", "Note\r"),
     ("'.':\n", "kept in the clear\r"),
     ("", ".\r"),
-    ("saved\n> ", "reboot\r"),
+    ("saved 1 Note\n1> ", "reboot\r"),
     ("rebooting on request", None),
 ]
 
 UNPROTECTED_SECOND_BOOT = [
     ("vault: opened (it has no secret); 1 entries", None),
     ("> ", "show 1\r"),
-    ("kept in the clear\n> ", "reboot\r"),
+    ("kept in the clear\n(text", "reboot\r"),
     ("rebooting on request", None),
 ]
 

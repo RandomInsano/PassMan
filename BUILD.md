@@ -27,8 +27,13 @@ rustup component add llvm-tools --toolchain stable
 ## The consoles
 
 With the app running, `screen /dev/cu.usbmodempass_man1 115200` shows its log since boot (up to 64 KiB) and takes
-the console's commands (`help` lists them). No extra wiring; works with the Pirate Audio fitted. Both consoles
-share one session.
+the console's commands. No extra wiring; works with the Pirate Audio fitted.
+
+The console works like the screen: `list` numbers the entries, typing a number opens one (the prompt becomes
+`2> `), and then a single word acts on it: `reveal`, `name`, `user`, `password`, `text`, `delete`. Each change asks
+for one thing and is saved as soon as it is typed; an empty line closes the entry. `add` makes a new login or
+text item (a text ends with Ctrl-D or a line holding only `.`). `help` lists everything; `guide` prints the
+device's how-to.
 
 The entries live in an encrypted vault, `VAULT.BIN` on the SD card's boot partition (made, empty, at the first
 start with a card). On a card without a vault, type `setup`: it asks for a recovery passphrase (12 characters or
