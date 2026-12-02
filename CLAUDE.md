@@ -101,8 +101,8 @@ mechanically, add it to `clippy.toml`, the `core/src/lib.rs` lints or `ci/check-
   `ci/check-boards.sh` builds without the feature last, so `target/` never holds a QEMU image for `deploy.sh`.
 - The `qemu` feature also leaves out the mailbox and USB driver: the USB driver is only ever exercised on
   hardware. Its bring-up log lines start with `usb:` (register snapshot at connect, bus resets, enumeration speed,
-  every SETUP packet, interrupt-status changes). The lights blink fast if power-on or probe failed (the
-  backlight only while the display is down; once the display starts, the backlight stays lit).
+  every SETUP packet, interrupt-status changes). Nothing blinks any more (dropped 2026-12-01): the screen is the
+  health indicator, its backlight on once the display answers.
 - USB bring-up (2026-11-30 to 12-01): with the Pirate Audio fitted, every hub tried gave xHCI result 4 (USB
   transaction error) on macOS's first `SET_ADDRESS`, and the Pi's boot ROM babbled on the same paths. With the hat
   off (2026-12-01) the same driver enumerated cleanly at full speed on the same dock port and echoed CDC data. The

@@ -27,9 +27,6 @@ use pass_man_core::vault;
 use pass_man_pi_zero::console::{Console, KeySend, UartConsole};
 use pass_man_pi_zero::log;
 use pass_man_pi_zero::pirate_audio::{self, Display, PirateAudio};
-#[cfg(not(feature = "qemu"))]
-use pass_man_pi_zero::status_light::Blink;
-use pass_man_pi_zero::status_light::StatusLights;
 use pass_man_pi_zero::timer::SystemTimer;
 use pass_man_pi_zero::uart::Uart;
 use pass_man_pi_zero::vault_session::{PinOutcome, SessionError, State, VaultSession};
@@ -59,9 +56,8 @@ struct Board<'display> {
     timer: SystemTimer,
     watchdog: Watchdog,
     hat: PirateAudio,
-    lights: StatusLights,
     menu: QuickMenu,
-    /// `None` when the display didn't start; the backlight then keeps blinking.
+    /// `None` when the display didn't start; its backlight then stays off.
     display: Option<Display<'display>>,
     /// What is being typed, if anything.
     typist: Option<Typist>,
@@ -101,17 +97,15 @@ extern "C" fn boot_main() -> ! {
         "\npass_man {} on Raspberry Pi Zero",
         env!("CARGO_PKG_VERSION")
     );
-    let mut lights = StatusLights::init();
     let hat = PirateAudio::init(&mut timer);
     let uart = UartConsole::new(Uart::init(&mut timer));
     let vault = VaultSession::start(timer, || watchdog.feed(HANG_TIMEOUT_MICROS));
     let mut display_buffer = [0_u8; DISPLAY_BUFFER_BYTES];
-    let display = start_display(&mut display_buffer, &mut timer, &mut lights);
+    let display = start_display(&mut display_buffer, &mut timer);
     let mut board = Board {
         timer,
         watchdog,
         hat,
-        lights,
         menu: QuickMenu::new(),
         display,
         typist: None,
@@ -131,15 +125,13 @@ fn start_shell() {
     });
 }
 
-/// Starts the display and lights it; `None` (logged) if it doesn't answer.
+/// Starts the display; `None` (logged) if it doesn't answer.
 fn start_display<'buffer>(
     buffer: &'buffer mut [u8],
     timer: &mut SystemTimer,
-    lights: &mut StatusLights,
 ) -> Option<Display<'buffer>> {
     match pirate_audio::start_display(buffer, timer) {
         Ok(display) => {
-            lights.light_display();
             log_line!("display: started");
             Some(display)
         }
@@ -493,14 +485,13 @@ impl Board<'_> {
 }
 
 /// Starts the USB link beside the UART console and runs the main loop with both. If the USB core
-/// can't be powered or isn't the expected one, the lights blink fast and the UART runs alone.
+/// can't be powered or isn't the expected one, the UART runs alone (the log says why).
 #[cfg(not(feature = "qemu"))]
 fn start_consoles(board: &mut Board<'_>, mut uart: UartConsole) -> ! {
     use pass_man_pi_zero::console::UsbLink;
     use pass_man_pi_zero::dwc2::{self, Dwc2Bus};
 
     let Some(hardware) = dwc2::start(&board.timer) else {
-        board.lights.set_blink(Blink::Fault);
         run(board, &mut uart)
     };
     let allocator = usb_device::bus::UsbBusAllocator::new(Dwc2Bus::new(hardware));
@@ -508,7 +499,6 @@ fn start_consoles(board: &mut Board<'_>, mut uart: UartConsole) -> ! {
         Some(usb) => run(board, &mut (uart, usb)),
         None => {
             log_line!("usb: device description rejected");
-            board.lights.set_blink(Blink::Fault);
             run(board, &mut uart)
         }
     }
@@ -525,7 +515,6 @@ fn run(board: &mut Board<'_>, consoles: &mut impl Console) -> ! {
         board.watchdog.feed(HANG_TIMEOUT_MICROS);
         board.service_hat();
         board.tick_lock_wait();
-        board.lights.poll(&board.timer);
         let mut reboot_asked = RebootAsked::No;
         consoles.poll(&mut |byte| {
             let action = type_into_shell(byte);

@@ -3,12 +3,13 @@
 //! Pins (BCM numbers, from pinout.xyz): buttons A 5, B 6, X 16, Y 24 (20 on older boards); display
 //! chip select CE1 (7), data/command 9, MOSI 10, clock 11, backlight 13; I2S 18, 19, 21; amp enable
 //! 25. The display is driven by `mipidsi` through `embedded-hal-bus`'s `ExclusiveDevice`, with
-//! chip select as a plain GPIO output; the backlight belongs to [`crate::status_light`].
+//! chip select as a plain GPIO output. The backlight goes on once the display answers, so a dark
+//! screen means the firmware didn't get that far.
 
 use core::convert::Infallible;
 
 use embedded_hal::delay::DelayNs;
-use embedded_hal::digital::InputPin;
+use embedded_hal::digital::{InputPin, OutputPin};
 use embedded_hal_bus::spi::{DeviceError, ExclusiveDevice};
 use mipidsi::interface::{SpiError as InterfaceError, SpiInterface};
 use mipidsi::models::ST7789;
@@ -156,9 +157,17 @@ pub fn start_display<'buffer>(
         Err(never) => match never {},
     };
     let interface = SpiInterface::new(spi, data_command, buffer);
-    Builder::new(ST7789, interface)
+    let display = Builder::new(ST7789, interface)
         .display_size(DISPLAY_PIXELS, DISPLAY_PIXELS)
         .invert_colors(ColorInversion::Inverted)
         .orientation(Orientation::new().rotate(Rotation::Deg0))
-        .init(timer)
+        .init(timer)?;
+    light_backlight();
+    Ok(display)
+}
+
+/// Switches the backlight (GPIO 13, lit when high) on for good: the pin keeps its level once the
+/// handle is gone.
+fn light_backlight() {
+    let _ = Output::new(Line::fixed::<13>()).set_high();
 }
