@@ -6,7 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 firmware_tag=1.20260915
-firmware_files="bootcode.bin start.elf fixup.dat"
+firmware_files="bootcode.bin start_cd.elf fixup_cd.dat"
 board=boards/pi-zero
 out=target/pi-zero-boot
 cache=target/pi-firmware-$firmware_tag
@@ -27,7 +27,7 @@ done
 (cd "$board" && cargo build --release --locked "$@" >&2)
 objcopy=$(rustc +stable --print sysroot)/lib/rustlib/$(rustc +stable -vV | sed -n 's/^host: //p')/bin/llvm-objcopy
 "$objcopy" -O binary "$board/target/armv6-none-eabihf/release/app" "$out/app.img"
-rm -f "$out/kernel.img" "$out/loader.img"
+rm -f "$out/kernel.img" "$out/loader.img" "$out/start.elf" "$out/fixup.dat"
 for file in $firmware_files; do cp "$cache/$file" "$out/"; done
 cp "$board/config.txt" "$out/"
 echo "$out"

@@ -128,6 +128,10 @@ mechanically, add it to `clippy.toml`, the `core/src/lib.rs` lints or `ci/check-
   sends an image over QEMU's serial console and `ci/check-boards.sh` checks the card's `APP.IMG` is that image.
 - A card set up before 2026-12-01 has `kernel=loader.img` and `initramfs` in `config.txt`: copy the new
   `target/pi-zero-boot/` over it once.
+- Start-up time (2026-12-01): `config.txt` uses the cut-down GPU firmware (`start_cd.elf`, `gpu_mem=16`) and
+  `boot_delay=0`; before that a reboot took about 2.9 s to bring the USB port back. A card set up earlier still has
+  `start.elf`: copy the new `target/pi-zero-boot/` over it once. The `boot:` log line gives the split between the
+  firmware and the app.
 - The vault (`vault_session.rs`) runs Argon2id (`KdfCost::DEVICE`, 8 MiB, 3 passes) with the data cache off,
   at an unmeasured speed: the watchdog is stretched to 16 s around each run and the time is logged
   (`vault: ... took N ms`). Measure it on hardware before raising the cost; setup runs it twice.

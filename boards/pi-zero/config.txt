@@ -9,3 +9,11 @@ kernel_address=0x8000
 init_uart_clock=48000000
 # Don't patch the kernel image's first words with a boot stub or command line.
 disable_commandline_tags=1
+# Start faster: the cut-down GPU firmware (844 KB to load rather than 3 MB; no camera or video
+# codecs, which the app doesn't use) with the least GPU memory it allows, no wait before loading
+# the app (boot_delay is 1 s by default) and no rainbow splash on the HDMI port.
+start_file=start_cd.elf
+fixup_file=fixup_cd.dat
+gpu_mem=16
+boot_delay=0
+disable_splash=1

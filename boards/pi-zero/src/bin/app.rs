@@ -95,6 +95,7 @@ struct Typist {
 #[expect(unsafe_code, reason = "the boot assembly calls this symbol by name")]
 extern "C" fn boot_main() -> ! {
     let mut timer = SystemTimer;
+    let started_micros = timer.now_micros();
     let mut watchdog = Watchdog;
     watchdog.feed(HANG_TIMEOUT_MICROS);
     log_line!(
@@ -118,8 +119,20 @@ extern "C" fn boot_main() -> ! {
     };
     board.open_if_unprotected();
     board.show_vault_state();
+    log_boot_time(started_micros, board.timer.now_micros());
     start_shell();
     start_consoles(&mut board, uart)
+}
+
+/// Logs how long starting took, counted from when the system timer started (power-on; whether a
+/// watchdog reset restarts it too is unverified): the GPU firmware's part (with the boot code's
+/// zeroing of `.bss`), then the app's.
+fn log_boot_time(started_micros: u64, ready_micros: u64) {
+    log_line!(
+        "boot: the app started at {} ms and showed the menu {} ms later",
+        started_micros.div_ceil(1_000),
+        ready_micros.saturating_sub(started_micros).div_ceil(1_000)
+    );
 }
 
 fn start_shell() {
