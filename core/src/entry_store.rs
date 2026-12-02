@@ -52,6 +52,19 @@ pub const EXAMPLES: [Entry<'static>; 5] = [
     },
 ];
 
+/// The two entries of demo mode, shown while there is no vault so the menu can be tried. Made up
+/// like [`EXAMPLES`]; the console's `setup` clears them.
+pub const DEMO: [Entry<'static>; 2] = [
+    Entry::login("Example", "demo@example.com", "not-a-real-password"),
+    Entry {
+        name: "Demo note",
+        content: Content::Text(
+            "Hello from pass_man!\n\nOpening a text item and pressing the top right button \
+             types all of it into the computer.\n",
+        ),
+    },
+];
+
 /// Why an entry was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddError {
@@ -355,6 +368,15 @@ impl<const BYTES: usize> EntryStore<BYTES> {
     pub fn add_examples(&mut self) -> Result<(), AddError> {
         EXAMPLES
             .iter()
+            .try_for_each(|entry| self.add(entry).map(|_| ()))
+    }
+
+    /// Adds the entries of [`DEMO`].
+    ///
+    /// # Errors
+    /// As [`Self::add`]; entries before the refused one stay added.
+    pub fn add_demo(&mut self) -> Result<(), AddError> {
+        DEMO.iter()
             .try_for_each(|entry| self.add(entry).map(|_| ()))
     }
 

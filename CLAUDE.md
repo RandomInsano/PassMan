@@ -121,7 +121,8 @@ mechanically, add it to `clippy.toml`, the `core/src/lib.rs` lints or `ci/check-
   stores are fine (usb-device only uses those); don't add atomic read-modify-write until the MMU is on. That rules
   out `static_cell` (`portable-atomic` uses native LDREX/STREX on ARMv6 even with `critical-section`): large
   state such as the entries goes in a `static` `critical_section::Mutex<RefCell<_>>`, as in `log.rs`.
-- QEMU doesn't model GPIO pulls: every button reads pressed there.
+- QEMU doesn't model GPIO pulls: every button would read pressed there, so under the `qemu` feature the hat
+  reports no presses at all (back on home locks the vault, which would break `ci/qemu-console-test.py`).
 - `rpiboot` USB boot was tried and abandoned (2026-11-30): the boot ROM babbled through every hub tried. A loader
   took its place, and on 2026-12-01 the app's own `update` replaced the loader.
 - An update reaches the card, not RAM: the new build runs from the restart that follows. `ci/qemu-console-test.py`

@@ -122,8 +122,13 @@ impl Button {
         }
     }
 
-    /// Whether the button settled into pressed with this reading.
+    /// Whether the button settled into pressed with this reading. Never under QEMU, which has no
+    /// buttons and does not model the pull-ups: every pin reads low there, and a pressed back key
+    /// on home would lock the vault the tests have just made.
     fn newly_pressed(&mut self, now_micros: u64) -> bool {
+        if cfg!(feature = "qemu") {
+            return false;
+        }
         let level = match self.pin.is_low() {
             Ok(true) => Level::Pressed,
             Ok(false) | Err(_) => Level::Released,

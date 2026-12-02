@@ -257,6 +257,7 @@ impl Board<'_> {
                 }
             }
             Some(Response::Pin(pin)) => self.try_pin(&pin),
+            Some(Response::Lock) => self.lock_vault(),
             Some(Response::Unchanged) | None => {}
         }
     }
@@ -265,12 +266,29 @@ impl Board<'_> {
     fn show_vault_state(&mut self) {
         let (gate, access) = match self.vault.state() {
             State::NoCard => (Gate::Open, Access::Unsaved),
-            State::NoVault => (Gate::NeedsSetup, Access::NoVault),
+            State::NoVault => {
+                self.load_demo_entries();
+                (Gate::NeedsSetup, Access::NoVault)
+            }
             State::Locked => (Gate::Locked(self.lock_note()), Access::Locked),
             State::Open => (Gate::Open, Access::Open),
         };
         with_shell_and_entries(|shell, _| shell.set_access(access));
         self.set_gate(gate);
+    }
+
+    /// Puts the two demo entries in the store for demo mode (nothing else can be in it: there is
+    /// no vault, and the console's `setup` clears the store).
+    fn load_demo_entries(&self) {
+        let loaded = with_entries(|entries| {
+            if entries.is_empty() {
+                entries.clear();
+                let _ = entries.add_demo();
+            }
+        });
+        if loaded.is_none() {
+            log_line!("menu: could not load the demo entries");
+        }
     }
 
     /// What the lock screen should say when nothing else happened: no PIN, a wait, or ready.
@@ -345,17 +363,21 @@ impl Board<'_> {
             Action::Unlock => self.unlock_with_passphrase(),
             Action::NewPin => self.new_secret(Secret::Pin),
             Action::NewPassphrase => self.new_secret(Secret::Passphrase),
-            Action::Lock => {
-                let vault = &mut self.vault;
-                with_shell_and_entries(|shell, entries| {
-                    vault.lock(entries);
-                    shell.board_done("locked", &mut LogTerminal);
-                });
-                self.show_vault_state();
-            }
+            Action::Lock => self.lock_vault(),
             Action::Update => self.start_update(),
             Action::Reboot | Action::Nothing => {}
         }
+    }
+
+    /// Locks the vault (from the console's `lock` or the menu's back key on home) and shows the
+    /// lock screen.
+    fn lock_vault(&mut self) {
+        let vault = &mut self.vault;
+        with_shell_and_entries(|shell, entries| {
+            vault.lock(entries);
+            shell.board_done("locked", &mut LogTerminal);
+        });
+        self.show_vault_state();
     }
 
     /// Takes the console's next bytes as new firmware, if there is a card to save it to.
