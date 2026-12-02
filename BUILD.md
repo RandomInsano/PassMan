@@ -46,11 +46,8 @@ the PIN off until `pin` sets a new one. `pin` and `passphrase` change either, or
 word `erase`, overwrites `VAULT.BIN`, and leaves a card with no vault, ready for `setup`. The SD card's own wear
 levelling may keep old blocks, so it is not a secure shredder.
 
-Without USB, use the serial console:
-
-Wire a 3.3 V USB-serial adapter to GPIO 14/15 and ground as `docs/serial-wiring.html` shows (pins 6, 8, 10;
-TX and RX crossed; adapter VCC unconnected), then open it with `screen /dev/cu.usbserial-* 115200`. The log
-since boot appears as soon as the firmware runs; lines starting `usb:` follow the USB link's bring-up.
+The UART on GPIO 14/15 (`docs/serial-wiring.html`) is not used on hardware any more: touching its pins typed
+noise into the console. Only the QEMU build uses it.
 
 ## The keyboard
 

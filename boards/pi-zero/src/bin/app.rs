@@ -26,12 +26,11 @@ use pass_man_core::quick_menu::{
 use pass_man_core::shell::{Access, Action, Shell, Terminal};
 use pass_man_core::ui::framebuffer::{FrameBuffer, SIDE};
 use pass_man_core::vault;
-use pass_man_pi_zero::console::{Console, KeySend, UartConsole};
+use pass_man_pi_zero::console::{Console, KeySend};
 use pass_man_pi_zero::firmware_update::{self, APP_FILE, BACKUP_FILE, Update, UpdateState};
 use pass_man_pi_zero::log;
 use pass_man_pi_zero::pirate_audio::{self, Display, PirateAudio};
 use pass_man_pi_zero::timer::SystemTimer;
-use pass_man_pi_zero::uart::Uart;
 use pass_man_pi_zero::vault_session::{PinOutcome, SessionError, State, VaultSession};
 use pass_man_pi_zero::watchdog::Watchdog;
 use pass_man_pi_zero::{HANG_TIMEOUT_MICROS, log_line};
@@ -119,7 +118,6 @@ extern "C" fn boot_main() -> ! {
         env!("CARGO_PKG_VERSION")
     );
     let hat = PirateAudio::init(&mut timer);
-    let uart = UartConsole::new(Uart::init(&mut timer));
     let vault = VaultSession::start(timer, || watchdog.feed(HANG_TIMEOUT_MICROS));
     // The GPU powers USB on while the display starts and the menu is drawn; nothing in between may
     // use the mailbox.
@@ -137,11 +135,10 @@ extern "C" fn boot_main() -> ! {
         vault,
         update: None,
     };
-    board.open_if_unprotected();
-    board.show_vault_state();
+    board.show_first_screen();
     log_boot_time(started_micros, board.timer.now_micros());
     start_shell();
-    start_consoles(&mut board, uart, usb_power)
+    start_consoles(&mut board, &mut timer, usb_power)
 }
 
 /// Logs how long starting took, counted from when the system timer started (power-on; whether a
@@ -325,6 +322,15 @@ impl Board<'_> {
         }
     }
 
+    /// Lets the menu scroll a long name in focus, drawing when it moved.
+    fn tick_menu(&mut self) {
+        let now_micros = self.timer.now_micros();
+        let menu = &mut self.menu;
+        if with_entries(|entries| menu.tick(now_micros, entries)) == Some(Redraw::Needed) {
+            self.draw_menu();
+        }
+    }
+
     /// Counts a PIN wait down on the screen, once a second, until the PIN pad is back.
     fn tick_lock_wait(&mut self) {
         if let Gate::Locked(LockNote::Wait { seconds }) = self.menu.gate()
@@ -333,6 +339,16 @@ impl Board<'_> {
             let note = self.lock_note();
             self.set_gate(Gate::Locked(note));
         }
+    }
+
+    /// Shows what the vault allows at start. The screen is drawn even when the menu thinks nothing
+    /// changed (an unprotected vault opens to the menu's starting gate), and only then is the
+    /// backlight lit, so the panel's power-on noise is never seen.
+    fn show_first_screen(&mut self) {
+        self.open_if_unprotected();
+        self.show_vault_state();
+        self.draw_menu();
+        pirate_audio::light_backlight();
     }
 
     /// Opens a vault that has no secret to wait for.
@@ -650,29 +666,34 @@ const fn request_usb_power<'message>(
     core::marker::PhantomData
 }
 
-/// Starts the USB link beside the UART console and runs the main loop with both. If the USB core
-/// can't be powered or isn't the expected one, the UART runs alone (the log says why).
+/// Starts the USB link, the only console on hardware, and runs the main loop with it. The UART is
+/// left alone: its receive pin picked up noise as typing when touched. If the USB core can't be
+/// powered or isn't the expected one, the loop runs without a console (the menu still works).
 #[cfg(not(feature = "qemu"))]
-fn start_consoles(board: &mut Board<'_>, mut uart: UartConsole, usb_power: UsbPower<'_>) -> ! {
-    use pass_man_pi_zero::console::UsbLink;
+fn start_consoles(board: &mut Board<'_>, _timer: &mut SystemTimer, usb_power: UsbPower<'_>) -> ! {
+    use pass_man_pi_zero::console::{NoConsole, UsbLink};
     use pass_man_pi_zero::dwc2::{self, Dwc2Bus};
 
     let Some(hardware) = usb_power.and_then(|power| dwc2::start(power, &board.timer)) else {
-        run(board, &mut uart)
+        run(board, &mut NoConsole)
     };
     let allocator = usb_device::bus::UsbBusAllocator::new(Dwc2Bus::new(hardware));
     match UsbLink::new(&allocator, UsbLink::APP_SERIAL) {
-        Some(usb) => run(board, &mut (uart, usb)),
+        Some(mut usb) => run(board, &mut usb),
         None => {
             log_line!("usb: device description rejected");
-            run(board, &mut uart)
+            run(board, &mut NoConsole)
         }
     }
 }
 
+/// QEMU has no USB: the UART on its terminal is the console.
 #[cfg(feature = "qemu")]
-fn start_consoles(board: &mut Board<'_>, mut uart: UartConsole, _usb_power: UsbPower<'_>) -> ! {
-    run(board, &mut uart)
+fn start_consoles(board: &mut Board<'_>, timer: &mut SystemTimer, _usb_power: UsbPower<'_>) -> ! {
+    use pass_man_pi_zero::console::UartConsole;
+    use pass_man_pi_zero::uart::Uart;
+
+    run(board, &mut UartConsole::new(Uart::init(timer)))
 }
 
 /// The main loop: keep the watchdog fed, service the consoles and the hat.
@@ -681,6 +702,7 @@ fn run(board: &mut Board<'_>, consoles: &mut impl Console) -> ! {
         board.watchdog.feed(HANG_TIMEOUT_MICROS);
         board.service_hat();
         board.tick_lock_wait();
+        board.tick_menu();
         let mut reboot_asked = RebootAsked::No;
         consoles.poll(&mut |byte| {
             if let Some(update) = board.update.as_mut() {

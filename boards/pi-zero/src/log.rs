@@ -30,7 +30,11 @@ type Buffer = Mutex<RefCell<LogBuffer<CAPACITY>>>;
 static UART_LOG: Buffer = Mutex::new(RefCell::new(LogBuffer::new()));
 static USB_LOG: Buffer = Mutex::new(RefCell::new(LogBuffer::new()));
 
-const SINKS: [Sink; 2] = [Sink::Uart, Sink::Usb];
+/// The sinks a console drains: USB on hardware, the UART in QEMU (which has no USB).
+#[cfg(not(feature = "qemu"))]
+const SINKS: [Sink; 1] = [Sink::Usb];
+#[cfg(feature = "qemu")]
+const SINKS: [Sink; 1] = [Sink::Uart];
 
 /// Appends a formatted line to the log: `log_line!("usb: {error:?}")`.
 #[macro_export]

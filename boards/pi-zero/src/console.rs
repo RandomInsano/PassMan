@@ -1,13 +1,13 @@
 //! The consoles: where log text goes and typed bytes come from (for `pass_man_core::shell`, which
 //! echoes them through the log).
 //!
-//! The main console is UART0 on GPIO 14/15: on hardware through a 3.3 V USB-serial adapter
-//! (docs/serial-wiring.html), in QEMU on the terminal running it. It drains [`crate::log`] a FIFO's
-//! worth at a time, so a long log never stalls the main loop, and [`Console::flush`] sends the rest
-//! before a reset. On hardware the USB link (a CDC-ACM serial port on the OTG connector) runs beside
-//! it with its own copy of the log ([`crate::log::Sink`]): it shows the log while a terminal has the
-//! port open, takes typing too, and logs its state changes. The same USB device is also a
-//! keyboard, which types text items out ([`Console::send_key_report`]).
+//! On hardware the console is the USB link (a CDC-ACM serial port on the OTG connector): it shows
+//! the log ([`crate::log`]) while a terminal has the port open, takes typing, and logs its state
+//! changes. The same USB device is also a keyboard, which types text items out
+//! ([`Console::send_key_report`]). The UART is not used on hardware (since 2026-12-02): its receive
+//! pin picked up noise as typing when touched. In QEMU, which has no USB, UART0 on the terminal
+//! running it is the console; it drains the log a FIFO's worth at a time, so a long log never
+//! stalls the main loop, and [`Console::flush`] sends the rest before a reset.
 
 use pass_man_core::keyboard::Report;
 
@@ -36,6 +36,17 @@ pub trait Console {
     fn send_key_report(&mut self, _report: &Report) -> KeySend {
         KeySend::NoKeyboard
     }
+}
+
+/// No console at all: nothing is typed and nothing is shown. The main loop runs with it when USB
+/// could not start.
+#[derive(Debug)]
+pub struct NoConsole;
+
+impl Console for NoConsole {
+    fn poll(&mut self, _typed: &mut dyn FnMut(u8)) {}
+
+    fn flush(&mut self) {}
 }
 
 /// Two consoles serviced together; typing on either counts.

@@ -20,12 +20,13 @@ library packaging.
   app checks the `PMAP` marker word (`boot.rs`), copies `APP.IMG` to `APP.BAK`, writes the new one and restarts
   (`firmware_update.rs`). There is no loader any more (removed 2026-12-01): an app that can't boot or take an
   update needs the card in the Mac (rename `app.bak` back to `app.img`).
-- The console is UART0 on GPIO 14/15 through a 3.3 V USB-serial adapter (`docs/serial-wiring.html`). The owner
-  first chose USB CDC on the OTG port only (2026-11-30), then moved to the UART on 2026-12-01 after the Mac could
-  not enumerate the Pi through any hub tried. On hardware the USB link still runs beside the UART and logs its
-  state. The log (`log.rs`, `log_line!`) keeps one 64 KiB `LogBuffer` per console (enough to show a whole text item) (`log::Sink`): the UART drains
-  its copy a FIFO's worth (16 bytes) per pass, so the main loop never blocks; the app's USB port drains its copy
-  while a terminal has it open (DTR), so `screen /dev/cu.usbmodempass_man1` (macOS names it `usbmodem` + the USB serial number + 1; it can't drop the `usbmodem`) shows the whole log with the hat on.
+- On hardware the console is the app's USB serial port: `screen /dev/cu.usbmodempass_man1` (macOS names it
+  `usbmodem` + the USB serial number + 1; it can't drop the `usbmodem`) shows the whole log and takes commands.
+  History: USB only (2026-11-30), then UART0 on GPIO 14/15 beside USB (2026-12-01, while USB would not enumerate),
+  then USB only again (2026-12-02): the owner found touching the UART pins typed noise into the shell. The UART is
+  not set up on hardware; under the `qemu` feature (QEMU has no USB) it is the console. The log (`log.rs`,
+  `log_line!`) keeps a 64 KiB `LogBuffer` (enough to show a whole text item) for the console's sink (`log::Sink`),
+  drained while a terminal has the port open (DTR).
 - `tools/`: `pi-zero-image.sh` (build + SD boot directory), `deploy.sh`/`deploy.py` (install over USB),
   `qemu-pi-zero.sh` (the `cargo run` runner). `BUILD.md` has the steps.
 

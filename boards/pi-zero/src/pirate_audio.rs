@@ -182,7 +182,6 @@ pub fn start_display<'buffer>(
         .invert_colors(ColorInversion::Inverted)
         .orientation(Orientation::new().rotate(Rotation::Deg0))
         .init(timer)?;
-    light_backlight();
     Ok(display)
 }
 
@@ -218,6 +217,6 @@ impl Model for Panel {
 
 /// Switches the backlight (GPIO 13, lit when high) on for good: the pin keeps its level once the
 /// handle is gone.
-fn light_backlight() {
+pub fn light_backlight() {
     let _ = Output::new(Line::fixed::<13>()).set_high();
 }
