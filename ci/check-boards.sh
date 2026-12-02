@@ -14,6 +14,14 @@ release=boards/pi-zero/target/armv6-none-eabihf/release
   cargo build --locked --release --features qemu
 )
 
+# Large statics must start as all zeros, so they go in .bss instead of the image every update sends.
+data_bytes=$("$(find "$(rustc --print sysroot)" -name llvm-size | head -1)" -A "$release/app" |
+  awk '$1 == ".data" { print $2 }')
+if [ "${data_bytes:-0}" -gt 16384 ]; then
+  echo "app: .data is $data_bytes bytes; a large static starts non-zero (see llvm-nm -S --size-sort)" >&2
+  exit 1
+fi
+
 # QEMU has no timeout of its own and macOS has no `timeout`: kill it after a few seconds. The SD
 # card is a blank FAT image, as tools/make-test-card.sh writes.
 log=$(mktemp)

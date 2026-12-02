@@ -83,10 +83,11 @@ pub enum Action {
 /// What the console may do, as the vault allows; the board sets it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
+    /// The vault is locked: only `unlock`. Where the shell starts (first, so a new shell is all
+    /// zeros and goes in `.bss`).
+    Locked,
     /// There is no vault yet: only `setup`.
     NoVault,
-    /// The vault is locked: only `unlock`.
-    Locked,
     /// The vault is open: everything.
     Open,
     /// There is nowhere to keep a vault (no SD card): everything, and nothing is kept.

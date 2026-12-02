@@ -121,6 +121,8 @@ pub struct EntryStore<const BYTES: usize> {
     bytes: [u8; BYTES],
     used: usize,
     count: usize,
+    /// The next id [`Self::add`] hands out, or less (0 when new: a store that starts as all zeros
+    /// goes in `.bss` rather than in the firmware image); ids start at [`FIRST_ENTRY_ID`].
     next_id: u32,
 }
 
@@ -202,7 +204,7 @@ impl<const BYTES: usize> EntryStore<BYTES> {
             bytes: [0; BYTES],
             used: 0,
             count: 0,
-            next_id: FIRST_ENTRY_ID,
+            next_id: 0,
         }
     }
 
@@ -212,8 +214,8 @@ impl<const BYTES: usize> EntryStore<BYTES> {
     /// An [`AddError`] names the field that is empty or too long, or says the store is full; the
     /// store is unchanged.
     pub fn add(&mut self, entry: &Entry<'_>) -> Result<EntryId, AddError> {
-        let id = EntryId(self.next_id);
-        let next_id = self.next_id.checked_add(1).ok_or(AddError::OutOfIds)?;
+        let id = EntryId(self.next_id.max(FIRST_ENTRY_ID));
+        let next_id = id.0.checked_add(1).ok_or(AddError::OutOfIds)?;
         let header = record_header(entry)?;
         let id_bytes = id.0.to_le_bytes();
         let pieces = record_pieces(&id_bytes, &header, entry);
