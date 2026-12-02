@@ -211,6 +211,37 @@ impl CardFile<'_> {
         Ok(())
     }
 
+    /// Grows the file to `length` bytes with `fill`, keeping what it holds (nothing if it is that
+    /// long already). `tick` is called between blocks.
+    ///
+    /// # Errors
+    /// The card's error; the file may then have grown part of the way.
+    pub fn grow_to(
+        &self,
+        length: u32,
+        fill: u8,
+        mut tick: impl FnMut(),
+    ) -> Result<(), StorageError> {
+        const BLOCK: u32 = 512;
+        let block = [fill; 512];
+        self.card
+            .files
+            .file_seek_from_start(self.file, self.length)?;
+        let mut end = self.length;
+        while end < length {
+            // Up to the next block boundary, so later writes go a whole block at a time.
+            let to_boundary = BLOCK.saturating_sub(end.checked_rem(BLOCK).unwrap_or(0));
+            let size = to_boundary.min(length.saturating_sub(end));
+            let chunk = block
+                .get(..usize::try_from(size).unwrap_or(512))
+                .unwrap_or_default();
+            self.card.files.write(self.file, chunk)?;
+            end = end.saturating_add(size);
+            tick();
+        }
+        Ok(())
+    }
+
     /// Closes the file and its directory, saving the file's directory entry.
     ///
     /// # Errors

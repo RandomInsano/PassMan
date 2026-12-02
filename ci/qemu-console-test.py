@@ -5,7 +5,7 @@ itself on the next boot. An update: the app image is sent over the console and s
 compares the card's APP.IMG with it). Checks the SD driver, FAT, the vault file, the map, Argon2id,
 the sealing, the wipe command and the update path end to end.
 Usage: qemu-console-test.py <release dir> <flat app image> <vault card> <unprotected card>
-<update card>. Standard library only; run with python3 -I."""
+<short card> <update card>. Standard library only; run with python3 -I."""
 import os
 import select
 import struct
@@ -87,6 +87,25 @@ UNPROTECTED_SECOND_BOOT = [
 ]
 
 
+# A vault file cut short is filled out at start, and then holds a vault like any other.
+SHORT_FIRST_BOOT = [
+    ("VAULT.BIN is 1000000 bytes, not 4194304; filling it out", None),
+    ("no vault yet", "setup\r"),
+    ("passphrase: 12 characters", "\r"),
+    ("PIN:", "\r"),
+    ("the vault is made and open\n> ", "add login\r"),
+    ("name: ", "Kept\r"),
+    ("user: ", "me\r"),
+    ("password (not shown): ", "pw\r"),
+    ("saved 1 Kept\n1> ", "reboot\r"),
+    ("rebooting on request", None),
+]
+
+SHORT_SECOND_BOOT = [
+    ("vault: opened (it has no secret); 1 entries", None),
+]
+
+
 def update_steps(image):
     frame = struct.pack("<4sII", b"PMLD", len(image), zlib.crc32(image)) + image
     return [
@@ -131,13 +150,15 @@ def fail(problem, output):
 
 
 def main():
-    release, flat, card, unprotected_card, update_card = sys.argv[1:6]
+    release, flat, card, unprotected_card, short_card, update_card = sys.argv[1:7]
     boot(release, card, FIRST_BOOT)
     boot(release, card, SECOND_BOOT)
     boot(release, card, THIRD_BOOT)
     boot(release, card, FOURTH_BOOT)
     boot(release, unprotected_card, UNPROTECTED_FIRST_BOOT)
     boot(release, unprotected_card, UNPROTECTED_SECOND_BOOT)
+    boot(release, short_card, SHORT_FIRST_BOOT)
+    boot(release, short_card, SHORT_SECOND_BOOT)
     with open(flat, "rb") as image:
         boot(release, update_card, update_steps(image.read()))
 

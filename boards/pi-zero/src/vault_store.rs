@@ -24,6 +24,8 @@ pub const FILE_NAME: &str = "VAULT.BIN";
 pub const FILE_BYTES: u32 = 4 * 1024 * 1024;
 /// The erase unit: a page must hold the largest sealed entry (about 33 KiB).
 const PAGE_BYTES: usize = 64 * 1024;
+/// What erased flash reads as.
+const ERASED: u8 = 0xFF;
 /// Bytes written at a time while making the file or erasing a page.
 const FILL_CHUNK_BYTES: usize = 512;
 
@@ -49,27 +51,68 @@ pub enum StoreError {
     Map(sequential_storage::Error<FlashError>),
 }
 
-/// Makes the vault file, all erased, unless it is there. `tick` is called between blocks, to feed
-/// the watchdog while 4 MiB are written.
+/// Makes the vault file, all erased, unless it is there; a file cut short (by a write that
+/// stopped part way) is filled out with erased bytes to its full size, keeping what it holds:
+/// the map can't be read past the end of a short file. `tick` is called between blocks, to feed
+/// the watchdog while up to 4 MiB are written.
 ///
 /// # Errors
 /// [`StorageError`] if the card can't be read or written.
 pub fn ensure_file(card: &Card, tick: impl FnMut()) -> Result<(), StorageError> {
-    match card.open_file(FILE_NAME) {
-        Ok(file) => file.close(),
-        Err(StorageError::Files(embedded_sdmmc::Error::NotFound)) => erase_file(card, tick),
-        Err(other) => Err(other),
-    }
+    let file = match card.open_file(FILE_NAME) {
+        Ok(file) => file,
+        Err(StorageError::Files(embedded_sdmmc::Error::NotFound)) => {
+            return create_file(card, tick);
+        }
+        Err(other) => return Err(other),
+    };
+    let length = file.length();
+    let grown = if length < FILE_BYTES {
+        log_line!("vault: {FILE_NAME} is {length} bytes, not {FILE_BYTES}; filling it out");
+        file.grow_to(FILE_BYTES, ERASED, tick)
+    } else {
+        Ok(())
+    };
+    let closed = file.close();
+    grown?;
+    closed
 }
 
-/// Writes the vault file afresh, all erased: whatever it held is overwritten (the card may keep
-/// old blocks under its own wear levelling). `tick` is called between blocks.
+/// Erases the vault file: overwrites all of it in place, so a wipe that stops part way never
+/// leaves the file short (the card may keep old blocks under its own wear levelling). Makes the
+/// file if it is missing. `tick` is called between blocks.
 ///
 /// # Errors
 /// [`StorageError`] if the card can't be written; the file may then be partly overwritten.
 pub fn erase_file(card: &Card, mut tick: impl FnMut()) -> Result<(), StorageError> {
+    let file = match card.open_file(FILE_NAME) {
+        Ok(file) => file,
+        Err(StorageError::Files(embedded_sdmmc::Error::NotFound)) => {
+            return create_file(card, tick);
+        }
+        Err(other) => return Err(other),
+    };
+    let erased = [ERASED; FILL_CHUNK_BYTES];
+    let mut written = Ok(());
+    let length = file.length().min(FILE_BYTES);
+    for offset in (0..length).step_by(FILL_CHUNK_BYTES) {
+        let size = usize::try_from(length.saturating_sub(offset)).unwrap_or(FILL_CHUNK_BYTES);
+        written = file.write_at(offset, erased.get(..size).unwrap_or(&erased));
+        tick();
+        if written.is_err() {
+            break;
+        }
+    }
+    let grown = written.and_then(|()| file.grow_to(FILE_BYTES, ERASED, &mut tick));
+    let closed = file.close();
+    grown?;
+    closed
+}
+
+/// Makes the vault file at its full size, all erased.
+fn create_file(card: &Card, mut tick: impl FnMut()) -> Result<(), StorageError> {
     card.replace_file(FILE_NAME, FILE_BYTES, |_, block| {
-        block.fill(0xFF);
+        block.fill(ERASED);
         tick();
     })
 }

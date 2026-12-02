@@ -48,12 +48,21 @@ for expected in 'pass_man .* on Raspberry Pi Zero' 'sd: card ready' 'no vault ye
 done
 rm -f "$log"
 
-# Work the console on fresh cards: two vaults, and an update whose APP.IMG must be the image sent.
+# Work the console on fresh cards: two vaults, a vault file cut short (as an interrupted wipe left
+# one on hardware, 2026-12-02), and an update whose APP.IMG must be the image sent (last).
 cards=""
-for name in vault unprotected update; do
+for name in vault unprotected short update; do
   card=$(mktemp)
   tools/make-test-card.sh "$card"
   cards="$cards $card"
+  if [ "$name" = short ]; then
+    short_vault=$(mktemp)
+    python3 -I -c 'import sys; open(sys.argv[1], "wb").write(b"\xff" * 1000000)' "$short_vault"
+    config=$(mktemp)
+    printf 'drive x: file="%s" partition=1\nmtools_skip_check=1\n' "$card" >"$config"
+    MTOOLSRC=$config mcopy -o "$short_vault" x:VAULT.BIN
+    rm -f "$short_vault" "$config"
+  fi
 done
 flat=$(mktemp)
 "$(find "$(rustc --print sysroot)" -name llvm-objcopy | head -1)" -O binary "$release/app" "$flat"
