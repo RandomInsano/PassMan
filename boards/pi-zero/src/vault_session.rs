@@ -444,15 +444,20 @@ impl VaultSession {
         let card = self.card.as_ref().ok_or(SessionError::NoCard)?;
         entries.clear();
         let mut unreadable: u32 = 0;
-        with_buffers(|buffers| {
+        let loaded = with_buffers(|buffers| {
             let Buffers { item, open } = buffers;
             vault_store::for_each(card, item, |id, sealed| {
                 if id >= FIRST_ENTRY_ID && !load_entry(&key, id, sealed, open, entries) {
                     unreadable = unreadable.saturating_add(1);
                 }
             })
-        })?
-        .map_err(SessionError::Store)?;
+        })
+        .and_then(|walked| walked.map_err(SessionError::Store));
+        if let Err(error) = loaded {
+            // Some entries may be open in the store already: a locked vault holds none.
+            entries.clear();
+            return Err(error);
+        }
         if unreadable > 0 {
             log_line!("vault: {unreadable} stored entries could not be opened and were skipped");
         }
@@ -537,7 +542,9 @@ const fn given(secret: &[u8]) -> Option<&[u8]> {
     }
 }
 
-/// Opens one stored entry and puts it in `entries`; whether that worked.
+/// Opens one stored entry and puts it in `entries`; whether that worked. The map gives an entry's
+/// copies oldest first, so the newest decides: if it can't be opened, an older copy loaded before
+/// it is dropped rather than shown as if it were current.
 fn load_entry<const BYTES: usize>(
     key: &Key,
     id: u32,
@@ -553,6 +560,9 @@ fn load_entry<const BYTES: usize>(
         .ok()
         .is_some_and(|entry| entries.insert(EntryId(id), &entry).is_ok());
     zeroize::Zeroize::zeroize(open.as_mut_slice());
+    if !loaded && let Some(index) = entries.position_of(EntryId(id)) {
+        let _ = entries.remove(index);
+    }
     loaded
 }
 

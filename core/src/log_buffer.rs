@@ -6,6 +6,8 @@
 
 use core::fmt;
 
+use zeroize::Zeroize;
+
 /// Up to `CAPACITY` bytes of log text, oldest first.
 pub struct LogBuffer<const CAPACITY: usize> {
     bytes: [u8; CAPACITY],
@@ -28,11 +30,21 @@ impl<const CAPACITY: usize> LogBuffer<CAPACITY> {
         self.bytes.get(..self.length).unwrap_or_default()
     }
 
-    /// Forgets the first `count` pending bytes, once they have been sent.
+    /// Forgets the first `count` pending bytes, once they have been sent, and zeroes the space
+    /// they leave: log text can hold what the console showed, a revealed password among it.
     pub fn consume(&mut self, count: usize) {
         let count = count.min(self.length);
         self.bytes.copy_within(count..self.length, 0);
-        self.length = self.length.saturating_sub(count);
+        let remaining = self.length.saturating_sub(count);
+        if let Some(freed) = self.bytes.get_mut(remaining..self.length) {
+            freed.zeroize();
+        }
+        self.length = remaining;
+    }
+
+    /// Forgets every pending byte, zeroing them.
+    pub fn discard(&mut self) {
+        self.consume(self.length);
     }
 
     /// How many bytes were dropped because the buffer was full, since the last call; resets the count.
@@ -100,5 +112,17 @@ mod tests {
         assert_eq!(log.pending(), b"abcd");
         assert_eq!(log.take_dropped_bytes(), 2);
         assert_eq!(log.take_dropped_bytes(), 0);
+    }
+
+    #[test]
+    fn sent_and_discarded_bytes_are_zeroed() {
+        let mut log = LogBuffer::<16>::new();
+        log.push(b"secret password");
+        log.consume(7);
+        assert_eq!(log.pending(), b"password");
+        assert!(log.bytes[8..].iter().all(|&byte| byte == 0));
+        log.discard();
+        assert_eq!(log.pending(), b"");
+        assert!(log.bytes.iter().all(|&byte| byte == 0));
     }
 }

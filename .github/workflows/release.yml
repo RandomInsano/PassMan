@@ -26,7 +26,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Rust toolchains
         run: |
@@ -34,10 +34,7 @@ jobs:
           rustup default stable
           rustup toolchain install "$BOARD_TOOLCHAIN" --profile minimal --component rust-src
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: boards/pi-zero -> target
-
+      # No build cache here: the published image is built from a clean tree.
       - name: Build the boot directory
         run: tools/pi-zero-image.sh
 

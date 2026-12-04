@@ -176,6 +176,7 @@ mod usb {
     use usbd_serial::SerialPort;
 
     use pass_man_core::keyboard::Report;
+    use pass_man_core::log_buffer::LogBuffer;
     use pass_man_core::platform::Clock;
 
     use super::{Console, KeySend};
@@ -246,6 +247,15 @@ mod usb {
         usb: UsbSerial<'bus>,
         keyboard: HIDClass<'bus, Dwc2Bus>,
         reported_state: UsbDeviceState,
+        /// Whether a terminal had the port open (DTR) at the last poll.
+        terminal: Terminal,
+    }
+
+    /// Whether a terminal has the serial port open.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Terminal {
+        Open,
+        Closed,
     }
 
     impl<'bus> UsbLink<'bus> {
@@ -274,21 +284,42 @@ mod usb {
                 usb,
                 keyboard,
                 reported_state,
+                terminal: Terminal::Closed,
             })
         }
 
-        /// Hands the bytes of one received packet, if any, to `typed`.
+        /// Hands the bytes of one received packet, if any, to `typed`. Without a terminal (DTR
+        /// low) they are read and dropped: what the shell answered would wait in the log for
+        /// whoever opens the port next.
         fn take_typed_text(&mut self, typed: &mut dyn FnMut(u8)) {
             let mut packet = [0_u8; 64];
             let count = self.usb.port.read(&mut packet).unwrap_or(0);
+            if self.terminal == Terminal::Closed {
+                return;
+            }
             for &byte in packet.get(..count).unwrap_or_default() {
                 typed(byte);
             }
         }
 
+        /// Follows DTR. When the terminal closes, the log text it did not read is dropped: it
+        /// can hold the shell's answers (a revealed password), not meant for the next one. The
+        /// log from before any terminal opened is kept, to show the start-up.
+        fn follow_terminal(&mut self) {
+            let now = if self.usb.port.dtr() {
+                Terminal::Open
+            } else {
+                Terminal::Closed
+            };
+            if self.terminal == Terminal::Open && now == Terminal::Closed {
+                log::with_log(Sink::Usb, LogBuffer::discard);
+            }
+            self.terminal = now;
+        }
+
         /// Sends waiting log text while a terminal has the port open (DTR raised).
         fn send_log(&mut self) {
-            if !self.usb.port.dtr() {
+            if self.terminal == Terminal::Closed {
                 return;
             }
             log::with_log(Sink::Usb, |log| {
@@ -321,6 +352,7 @@ mod usb {
     impl Console for UsbLink<'_> {
         fn poll(&mut self, typed: &mut dyn FnMut(u8)) {
             self.poll_device();
+            self.follow_terminal();
             self.take_typed_text(typed);
             self.report_state_change();
             self.send_log();
@@ -367,6 +399,7 @@ mod usb {
             formatter
                 .debug_struct("UsbLink")
                 .field("reported_state", &self.reported_state)
+                .field("terminal", &self.terminal)
                 .finish_non_exhaustive()
         }
     }
