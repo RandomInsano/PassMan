@@ -30,7 +30,7 @@ library packaging.
 - `.github/workflows/`: `ci.yml` runs `ci/check-all.sh` on Ubuntu; `release.yml` publishes `target/pi-zero-boot/`
   as a zip on a `v*` tag, if `ci.yml` already passed on that commit (push `main`, wait for green, then tag; it never
   runs the checks itself). The board's nightly is named there too: keep it in step with `rust-toolchain.toml`.
-- `tools/`: `pi-zero-image.sh` (build + SD boot directory), `deploy.sh`/`deploy.py` (install over USB),
+- `tools/`: `pi-zero-image.sh` (build + SD boot directory), `release.sh` (tag and push a release once CI passed), `deploy.sh`/`deploy.py` (install over USB),
   `qemu-pi-zero.sh` (the `cargo run` runner). `BUILD.md` has the steps.
 
 ## Before every commit: `ci/check-all.sh`

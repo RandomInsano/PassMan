@@ -137,7 +137,8 @@ the device's waits protect only the card in the device. A long recovery passphra
 [BUILD.md](BUILD.md) lists the tools. In short: `tools/pi-zero-image.sh` builds `app.img` and gathers the card's
 files in `target/pi-zero-boot/`, and `ci/check-all.sh` runs every check, including a boot in QEMU. GitHub Actions
 runs the same checks on each push and pull request (`.github/workflows/ci.yml`). Pushing a tag such as `v0.1.0`
-on a commit whose CI run on `main` has passed builds and publishes a release (`.github/workflows/release.yml`); a tag with a hyphen (`v0.2.0-rc1`) becomes a
+on a commit whose CI run on `main` has passed builds and publishes a release
+(`tools/release.sh 1.2.0` tags and pushes) (`.github/workflows/release.yml`); a tag with a hyphen (`v0.2.0-rc1`) becomes a
 pre-release.
 
 ## Licence

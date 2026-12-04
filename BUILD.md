@@ -92,6 +92,12 @@ To move to a newer release, change the tag, delete `target/pi-firmware-*`, downl
 regenerate the sums with `shasum -a 256 bootcode.bin start_cd.elf fixup_cd.dat LICENCE.broadcom` (the
 licence goes on the card and in each release, as its terms require).
 
+## Releasing
+
+Push `main` and wait for CI to pass on GitHub, then `tools/release.sh 1.2.0` tags that commit `v1.2.0` and pushes
+the tag (`1.2.0-rc1` makes a pre-release). `.github/workflows/release.yml` builds and publishes the SD card zip,
+but only for a commit CI already passed; if CI was still running, re-run the Release job once it is green.
+
 ## Standalone (later)
 
 Copy the contents of `target/pi-zero-boot/` onto the SD card; the card's `app.img` is what runs without a host.
