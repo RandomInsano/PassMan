@@ -118,9 +118,10 @@ pub fn ensure_file(card: &Card, vault: VaultFile, tick: impl FnMut()) -> Result<
     closed
 }
 
-/// Erases all of `vault`'s file in place, so a wipe that stops part way never leaves the file
-/// short (the card may keep old blocks under its own wear levelling). Makes the file if it is
-/// missing. `tick` is called between blocks.
+/// Erases `vault`'s file in place: fills out a short one, then erases every page the map has
+/// used ([`purge`]; the others are erased already), so a wipe that stops part way never leaves
+/// the file short and takes a moment, not 4 MiB of writes. The card may keep old blocks under its
+/// own wear levelling. Makes the file if it is missing. `tick` is called between blocks.
 ///
 /// # Errors
 /// [`StorageError`] if the card can't be written; the file may then be partly erased.
@@ -136,10 +137,9 @@ pub fn erase_file(
         }
         Err(other) => return Err(other),
     };
-    let length = file.length().min(FILE_BYTES);
     let erased = file
         .grow_to(FILE_BYTES, ERASED, &mut tick)
-        .and_then(|()| erase_range(&file, 0, length, &mut tick));
+        .and_then(|()| purge_pages(&file, &mut tick));
     let closed = file.close();
     erased?;
     closed
