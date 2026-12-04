@@ -1,13 +1,17 @@
-# On a version tag (v0.1.0, v0.2.0-rc1, ...): wait for CI's result on the tagged commit rather
-# than run every check a second time, then build the SD card's boot directory with
-# tools/pi-zero-image.sh and publish it as a zip to extract onto the card (README.md). The commit
-# must have been pushed to main (push main, then the tag, or both at once). A tag with a hyphen
-# is published as a pre-release.
+# Publishes a release for a version tag (v0.1.0, v0.2.0-rc1, ...) once CI has passed on its commit,
+# without running the checks again or holding a runner while they run: when CI completes on main,
+# every v* tag on that commit not yet released is built and published; when a tag is pushed onto a
+# commit CI already passed, it is released at once. A tag on a commit never pushed to main is never
+# released. Each release is the SD card's boot directory from tools/pi-zero-image.sh, as a zip to
+# extract onto the card (README.md). A tag with a hyphen is published as a pre-release.
 name: Release
 
 on:
   push:
     tags: ["v*"]
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
 
 permissions:
   contents: read
@@ -18,36 +22,64 @@ env:
   BOARD_TOOLCHAIN: nightly-2026-09-02
 
 jobs:
-  release:
+  # Which tags to release now, as a JSON list (empty for none).
+  find:
+    if: >-
+      github.event_name == 'push' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 5
     permissions:
-      contents: write
+      contents: read
       actions: read
+    outputs:
+      tags: ${{ steps.find.outputs.tags }}
     steps:
-      # CI's run for this commit may not be listed yet when main and the tag are pushed together.
-      - name: Wait for CI on this commit
+      - id: find
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
-          run=""
-          for _ in $(seq 30); do
-            run=$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --event push --limit 1 \
-              --json databaseId --jq '.[0].databaseId // empty')
-            [ -n "$run" ] && break
-            sleep 10
-          done
-          if [ -z "$run" ]; then
-            echo "::error::CI never ran on $GITHUB_SHA: push the commit to main, then re-run this"
-            exit 1
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            ci=$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --event push --limit 1 \
+              --json status,conclusion --jq '.[0] | "\(.status) \(.conclusion)"')
+            case "$ci" in
+              "completed success") candidates=$GITHUB_REF_NAME ;;
+              "completed "*)
+                echo "::error::CI failed on $GITHUB_SHA; fix it on main and the tag's commit, then tag again"
+                exit 1 ;;
+              "") echo "::notice::No CI run on $GITHUB_SHA yet: when one passes on main, it releases $GITHUB_REF_NAME"
+                candidates="" ;;
+              *) echo "::notice::CI is running on $GITHUB_SHA: it releases $GITHUB_REF_NAME when it passes"
+                candidates="" ;;
+            esac
+          else
+            candidates=$(gh api "repos/$GH_REPO/tags" --paginate \
+              --jq ".[] | select(.commit.sha == \"$RUN_SHA\") | .name" | grep '^v' || true)
           fi
-          gh run watch "$run" --exit-status --interval 30 >/dev/null || {
-            echo "::error::CI failed on $GITHUB_SHA: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run"
-            exit 1
-          }
+          tags=()
+          for tag in $candidates; do
+            gh release view "$tag" >/dev/null 2>&1 || tags+=("$tag")
+          done
+          echo "tags=$(printf '%s\n' "${tags[@]}" | jq -Rsc 'split("\n") | map(select(. != ""))')" >> "$GITHUB_OUTPUT"
 
+  release:
+    needs: find
+    if: needs.find.outputs.tags != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    strategy:
+      matrix:
+        tag: ${{ fromJSON(needs.find.outputs.tags) }}
+    env:
+      TAG: ${{ matrix.tag }}
+    steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: refs/tags/${{ matrix.tag }}
 
       - name: Install Rust toolchains
         run: |
@@ -62,7 +94,7 @@ jobs:
       - name: Package
         id: package
         run: |
-          name="pass_man-${GITHUB_REF_NAME}-pi-zero"
+          name="pass_man-${TAG}-pi-zero"
           mkdir -p dist
           cp README.md LICENSE-MIT LICENSE-APACHE target/pi-zero-boot/
           (cd target/pi-zero-boot && zip -X -r "../../dist/$name.zip" .)
@@ -75,7 +107,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           prerelease=()
-          case "$GITHUB_REF_NAME" in *-*) prerelease=(--prerelease) ;; esac
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
-            --title "pass_man $GITHUB_REF_NAME" "${prerelease[@]}" \
+          case "$TAG" in *-*) prerelease=(--prerelease) ;; esac
+          gh release create "$TAG" --verify-tag --generate-notes \
+            --title "pass_man $TAG" "${prerelease[@]}" \
             "${{ steps.package.outputs.zip }}" dist/SHA256SUMS

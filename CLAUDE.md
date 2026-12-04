@@ -28,7 +28,8 @@ library packaging.
   `log_line!`) keeps a 64 KiB `LogBuffer` (enough to show a whole text item) for the console's sink (`log::Sink`),
   drained while a terminal has the port open (DTR).
 - `.github/workflows/`: `ci.yml` runs `ci/check-all.sh` on Ubuntu; `release.yml` publishes `target/pi-zero-boot/`
-  as a zip on a `v*` tag, once `ci.yml` has passed on that commit (it waits; it doesn't run the checks again). The board's nightly is named there too: keep it in step with `rust-toolchain.toml`.
+  as a zip on a `v*` tag, once `ci.yml` has passed on that commit (triggered by CI completing, or by the tag if CI
+  already passed; it never runs the checks again). The board's nightly is named there too: keep it in step with `rust-toolchain.toml`.
 - `tools/`: `pi-zero-image.sh` (build + SD boot directory), `deploy.sh`/`deploy.py` (install over USB),
   `qemu-pi-zero.sh` (the `cargo run` runner). `BUILD.md` has the steps.
 
