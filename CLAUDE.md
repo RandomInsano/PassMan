@@ -62,7 +62,9 @@ mechanically, add it to `clippy.toml`, the `core/src/lib.rs` lints or `ci/check-
 
 - **`update` is a back door.** It installs any image sent over the console, and new firmware can read the vault
   next time it is opened. The owner chose (2026-12-01) to allow it only while the vault is open or not yet made;
-  before release it must also verify a signature on the image.
+  since 2026-12-03 a person must also press X on the device for each update (`wipe` too), and an open vault's
+  console must be allowed on the device first (unless it unlocked with the passphrase or ran `setup`). Before
+  release `update` must also verify a signature on the image.
 
 - **Secrets.** Treat everything off the device (serial, USB, radio) as hostile; bound every length before using it.
   Zero secret buffers when done. Compare secrets in constant time. Randomness only from `Entropy`. Don't
@@ -124,6 +126,9 @@ mechanically, add it to `clippy.toml`, the `core/src/lib.rs` lints or `ci/check-
   stores are fine (usb-device only uses those); don't add atomic read-modify-write until the MMU is on. That rules
   out `static_cell` (`portable-atomic` uses native LDREX/STREX on ARMv6 even with `critical-section`): large
   state such as the entries goes in a `static` `critical_section::Mutex<RefCell<_>>`, as in `log.rs`.
+- QEMU has no buttons to answer the device's questions (allow the console, an update, a wipe), so under the
+  `qemu` feature they are allowed at once and logged (`qemu: ... allowed`); the refusing path is only tested on
+  the host (`quick_menu`) and on hardware.
 - QEMU doesn't model GPIO pulls: every button would read pressed there, so under the `qemu` feature the hat
   reports no presses at all (back on home locks the vault, which would break `ci/qemu-console-test.py`).
 - `rpiboot` USB boot was tried and abandoned (2026-11-30): the boot ROM babbled through every hub tried. A loader

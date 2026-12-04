@@ -21,7 +21,7 @@ use pass_man_core::fixed_vec::FixedVec;
 use pass_man_core::keyboard::{Report, Typing, Untypeable};
 use pass_man_core::platform::Clock;
 use pass_man_core::quick_menu::{
-    Gate, Key, LockNote, Pin, QuickMenu, Redraw, Response, TypeRequest, TypingEnd,
+    Answer, Gate, Key, LockNote, Pin, Question, QuickMenu, Redraw, Response, TypeRequest, TypingEnd,
 };
 use pass_man_core::shell::{Access, Action, Secrets, Shell, Terminal};
 use pass_man_core::ui::framebuffer::{FrameBuffer, SIDE};
@@ -41,6 +41,9 @@ use pass_man_pi_zero::{HANG_TIMEOUT_MICROS, log_line};
 const ENTRY_STORE_BYTES: usize = 1024 * 1024;
 /// The most keys one pass of the main loop can see pressed: one per button pin.
 const MOST_KEYS_AT_ONCE: usize = 5;
+/// The vault locks itself after this long without a key pressed or a byte typed (unless it has no
+/// secret, when locking would only open it again), and the console's permission ends.
+const IDLE_LOCK_MICROS: u64 = 10 * 60 * 1_000_000;
 /// Pixels `mipidsi` gathers per SPI write.
 const DISPLAY_BUFFER_BYTES: usize = 512;
 
@@ -83,6 +86,23 @@ struct Board<'display> {
     vault: VaultSession,
     /// New firmware arriving over the console, if `update` was typed.
     update: Option<Update>,
+    /// Whether the console may use the open vault.
+    trust: ConsoleTrust,
+    /// The consoles' terminal session ([`Console::session`]) as of this pass.
+    session: u32,
+    /// When a key was last pressed or a byte typed (system timer microseconds).
+    last_used_micros: u64,
+}
+
+/// Whether the console may use the open vault. A program on the computer can open the console as
+/// easily as a person can, so a person at the device allows it first ([`Question::UseConsole`]),
+/// unless the console itself proved it knows the vault (the passphrase, or `setup`). Either lasts
+/// for one terminal session, until the vault locks, or until the device sits unused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConsoleTrust {
+    NotYet,
+    /// For this session.
+    Allowed(u32),
 }
 
 /// Which secret the console is changing.
@@ -127,16 +147,7 @@ extern "C" fn boot_main() -> ! {
     let usb_power = request_usb_power(&mut usb_message, &timer);
     let mut display_buffer = [0_u8; DISPLAY_BUFFER_BYTES];
     let display = start_display(&mut display_buffer, &mut timer);
-    let mut board = Board {
-        timer,
-        watchdog,
-        hat,
-        menu: QuickMenu::new(),
-        display,
-        typist: None,
-        vault,
-        update: None,
-    };
+    let mut board = Board::new(timer, watchdog, hat, display, vault);
     board.show_first_screen();
     log_boot_time(started_micros, board.timer.now_micros());
     start_shell();
@@ -272,6 +283,31 @@ impl Typist {
     }
 }
 
+impl<'display> Board<'display> {
+    /// The board at start: the home screen, nothing typed, the console not yet allowed.
+    fn new(
+        timer: SystemTimer,
+        watchdog: Watchdog,
+        hat: PirateAudio,
+        display: Option<Display<'display>>,
+        vault: VaultSession,
+    ) -> Self {
+        Self {
+            timer,
+            watchdog,
+            hat,
+            menu: QuickMenu::new(),
+            display,
+            typist: None,
+            vault,
+            update: None,
+            trust: ConsoleTrust::NotYet,
+            session: 0,
+            last_used_micros: timer.now_micros(),
+        }
+    }
+}
+
 impl Board<'_> {
     /// Passes button presses to the menu.
     fn service_hat(&mut self) {
@@ -288,6 +324,7 @@ impl Board<'_> {
     }
 
     fn press(&mut self, key: Key) {
+        self.last_used_micros = self.timer.now_micros();
         let menu = &mut self.menu;
         match with_entries(|entries| menu.press(key, entries)) {
             Some(Response::Redraw) => self.draw_menu(),
@@ -300,7 +337,107 @@ impl Board<'_> {
             }
             Some(Response::Pin(pin)) => self.try_pin(&pin),
             Some(Response::Lock) => self.lock_vault(),
+            Some(Response::Answer(question, answer)) => {
+                self.draw_menu();
+                self.answered(question, answer);
+            }
             Some(Response::Unchanged) | None => {}
+        }
+    }
+
+    /// Takes one byte from the console: new firmware, or typing for the shell once the console
+    /// may use what the vault holds. Typing before that is dropped and the device asks.
+    fn take_console_byte(&mut self, byte: u8) -> RebootAsked {
+        self.last_used_micros = self.timer.now_micros();
+        if let Some(update) = self.update.as_mut() {
+            update.take(byte);
+            return RebootAsked::No;
+        }
+        if self.vault.state() == State::Open && self.trust != ConsoleTrust::Allowed(self.session) {
+            if self.menu.question().is_none() {
+                self.ask(Question::UseConsole);
+            }
+            if self.trust != ConsoleTrust::Allowed(self.session) {
+                return RebootAsked::No;
+            }
+        }
+        let action = type_into_shell(byte);
+        if action == Action::Reboot {
+            return RebootAsked::Yes;
+        }
+        self.act(action);
+        RebootAsked::No
+    }
+
+    /// Puts `question` on the screen and says so on the console. QEMU has no buttons, so there
+    /// it is allowed at once.
+    fn ask(&mut self, question: Question) {
+        log_line!(
+            "{}",
+            match question {
+                Question::UseConsole => "console: allow it on the device (X), then type again",
+                Question::Update => "update: waiting for the device: X installs it, Y refuses",
+                Question::Wipe => "wipe: waiting for the device: X erases, Y keeps the vault",
+            }
+        );
+        if cfg!(feature = "qemu") {
+            log_line!("qemu: {question:?} allowed: QEMU has no buttons to answer with");
+            return self.answered(question, Answer::Allow);
+        }
+        if self.menu.ask(question) == Redraw::Needed {
+            self.draw_menu();
+        }
+    }
+
+    /// Acts on a question's answer.
+    fn answered(&mut self, question: Question, answer: Answer) {
+        match (question, answer) {
+            (Question::UseConsole, Answer::Allow) => {
+                self.trust = ConsoleTrust::Allowed(self.session);
+                log_line!("console: allowed on the device; type again");
+            }
+            (Question::UseConsole, Answer::Refuse) => log_line!("console: refused on the device"),
+            (Question::Update, Answer::Allow) => self.start_update(),
+            (Question::Wipe, Answer::Allow) => self.wipe_vault(),
+            (Question::Update | Question::Wipe, Answer::Refuse) => {
+                with_shell_and_entries(|shell, _| {
+                    shell.board_done("refused on the device", &mut LogTerminal);
+                });
+            }
+        }
+    }
+
+    /// Follows the consoles' terminal session: when it changes, whoever types may be someone
+    /// else, so the permission ends and an open question is refused.
+    fn follow_session(&mut self, session: u32) {
+        if session == self.session {
+            return;
+        }
+        self.session = session;
+        self.trust = ConsoleTrust::NotYet;
+        if let Some(question) = self.menu.question() {
+            if self.menu.stop_asking() == Redraw::Needed {
+                self.draw_menu();
+            }
+            self.answered(question, Answer::Refuse);
+        }
+    }
+
+    /// After a spell without use: the console's permission ends, and the vault locks (unless it
+    /// has no secret, when locking would only open it again).
+    fn lock_when_idle(&mut self) {
+        let now = self.timer.now_micros();
+        if now.saturating_sub(self.last_used_micros) < IDLE_LOCK_MICROS || self.update.is_some() {
+            return;
+        }
+        self.last_used_micros = now;
+        self.trust = ConsoleTrust::NotYet;
+        if self.vault.state() == State::Open && !self.vault.is_unprotected() {
+            log_line!(
+                "vault: locked after {} minutes without use",
+                IDLE_LOCK_MICROS / 60_000_000
+            );
+            self.lock_vault();
         }
     }
 
@@ -448,8 +585,8 @@ impl Board<'_> {
             Action::NewPin => self.new_secret(Secret::Pin),
             Action::NewPassphrase => self.new_secret(Secret::Passphrase),
             Action::Lock => self.lock_vault(),
-            Action::Wipe => self.wipe_vault(),
-            Action::Update => self.start_update(),
+            Action::Wipe => self.ask(Question::Wipe),
+            Action::Update => self.ask(Question::Update),
             Action::Reboot | Action::Nothing => {}
         }
     }
@@ -457,6 +594,12 @@ impl Board<'_> {
     /// Locks the vault (from the console's `lock` or the menu's back key on home) and shows the
     /// lock screen.
     fn lock_vault(&mut self) {
+        self.trust = ConsoleTrust::NotYet;
+        if self.menu.question() == Some(Question::UseConsole)
+            && self.menu.stop_asking() == Redraw::Needed
+        {
+            self.draw_menu();
+        }
         let vault = &mut self.vault;
         with_shell_and_entries(|shell, entries| {
             vault.lock(entries);
@@ -541,11 +684,15 @@ impl Board<'_> {
 
     fn setup(&mut self) {
         let (vault, watchdog) = (&mut self.vault, &mut self.watchdog);
+        let (trust, session) = (&mut self.trust, self.session);
         with_shell_and_entries(|shell, entries| {
             let secrets = shell.secrets();
             let made = vault.setup(secrets.passphrase, secrets.pin, entries, watchdog);
             let message = match made {
-                Ok(()) => "the vault is made and open",
+                Ok(()) => {
+                    *trust = ConsoleTrust::Allowed(session);
+                    "the vault is made and open"
+                }
                 Err(error) => {
                     log_line!("vault: not made: {error:?}");
                     "the vault was not made (see the log)"
@@ -558,11 +705,13 @@ impl Board<'_> {
 
     fn unlock_with_passphrase(&mut self) {
         let (vault, watchdog) = (&mut self.vault, &mut self.watchdog);
+        let (trust, session) = (&mut self.trust, self.session);
         with_shell_and_entries(|shell, entries| {
             let passphrase = shell.secrets().passphrase;
             let message = match vault.unlock_with_passphrase(passphrase, entries, watchdog) {
                 Ok(count) => {
                     log_line!("vault: opened with the passphrase; {count} entries");
+                    *trust = ConsoleTrust::Allowed(session);
                     "unlocked"
                 }
                 Err(SessionError::Vault(vault::Error::WrongSecret)) => "wrong passphrase",
@@ -638,6 +787,7 @@ impl Board<'_> {
             let end = typist.end;
             return self.finish_typing(end);
         };
+        self.last_used_micros = self.timer.now_micros();
         match consoles.send_key_report(&report) {
             KeySend::Sent => {
                 with_entries(|entries| typist.report_sent(entries));
@@ -747,16 +897,12 @@ fn run(board: &mut Board<'_>, consoles: &mut impl Console) -> ! {
         board.service_hat();
         board.tick_lock_wait();
         board.tick_menu();
+        board.lock_when_idle();
+        board.follow_session(consoles.session());
         let mut reboot_asked = RebootAsked::No;
         consoles.poll(&mut |byte| {
-            if let Some(update) = board.update.as_mut() {
-                return update.take(byte);
-            }
-            let action = type_into_shell(byte);
-            if action == Action::Reboot {
+            if board.take_console_byte(byte) == RebootAsked::Yes {
                 reboot_asked = RebootAsked::Yes;
-            } else {
-                board.act(action);
             }
         });
         board.service_typing(consoles);

@@ -6,8 +6,8 @@ use embedded_graphics::primitives::Rectangle;
 
 use super::{
     Activity, Content, Entry, EntryStore, EntryView, Gate, HIDDEN_PASSWORD, HomeItem, Kind,
-    LOGIN_PARTS, LockNote, LoginItem, PIN_LENGTH, QuickMenu, TRIES_LEFT, View, last_first_line,
-    text_rows,
+    LOGIN_PARTS, LockNote, LoginItem, PIN_LENGTH, Question, QuickMenu, TRIES_LEFT, View,
+    last_first_line, text_rows,
 };
 use crate::keyboard;
 use crate::ui::cards::{Badge, Card, CardProgress, CardState, Icon, NoticePanel, PinEntry, Tone};
@@ -32,6 +32,28 @@ const DEMO_NOTICE: [&str; 6] = [
     "the console to add",
     "your own logins",
     "and text items.",
+];
+/// What each question says, at most six lines of `PANEL_COLUMNS` characters.
+const CONSOLE_QUESTION: [&str; 6] = [
+    "A program on the",
+    "computer wants the",
+    "open vault: every",
+    "entry. Allow it only",
+    "if you are using the",
+    "console yourself.",
+];
+const UPDATE_QUESTION: [&str; 5] = [
+    "The console sent",
+    "new firmware. It can",
+    "read the vault. Allow",
+    "it only if you sent",
+    "it yourself.",
+];
+const WIPE_QUESTION: [&str; 4] = [
+    "The console asks to",
+    "erase the vault and",
+    "every entry in it,",
+    "for good.",
 ];
 /// The words beside the top right key for each part of a login.
 const SEND_HINTS: [&str; LOGIN_PARTS] = ["type user", "type tab", "type pass"];
@@ -65,6 +87,9 @@ impl QuickMenu {
         let side = u32::try_from(SCREEN).unwrap_or(0);
         let screen = Rectangle::new(Point::zero(), Size::new(side, side));
         target.fill_solid(&screen, BG)?;
+        if let Some(question) = self.asking {
+            return draw_question(question, target);
+        }
         if let Gate::Locked(note) = self.gate {
             return self.draw_lock(note, target);
         }
@@ -544,6 +569,31 @@ impl core::fmt::Display for Counted {
 }
 
 /// Fills `lines` with the text's lines from `first_line` on; how many there are.
+/// A question over the whole screen: what it asks, and the two answers.
+fn draw_question<Target: Canvas>(
+    question: Question,
+    target: &mut Target,
+) -> Result<(), Target::Error> {
+    let header = Header {
+        path: &["pass_man"],
+        status: None,
+        marquee: Marquee::Still,
+    };
+    header.draw(target)?;
+    let hints = HintBands {
+        top_right: Some("allow"),
+        bottom_right: Some("refuse"),
+        ..HintBands::default()
+    };
+    hints.draw(target)?;
+    let (title, lines): (&str, &[&str]) = match question {
+        Question::UseConsole => ("Allow the console?", &CONSOLE_QUESTION),
+        Question::Update => ("Install firmware?", &UPDATE_QUESTION),
+        Question::Wipe => ("Erase the vault?", &WIPE_QUESTION),
+    };
+    NoticePanel { title, lines }.draw(target)
+}
+
 fn fill_window<'text>(
     lines: &mut [&'text str; TEXT_WINDOW_LINES],
     text: &'text str,

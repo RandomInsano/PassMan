@@ -61,7 +61,11 @@ Setting up is done on the console, a serial terminal over the same USB cable:
 - *Linux*: `screen /dev/ttyACM0 115200` (you may need to be in the `dialout` group).
 - *Windows*: open the new COM port (Device Manager → Ports) in PuTTY or another terminal, at 115200.
 
-Opening the console shows the log since start-up, then a prompt. Type `setup`. It asks for:
+Opening the console shows the log since start-up, then a prompt. While the vault is open, any program on the
+computer could use the console too, so the first thing you type brings up **Allow the console?** on the screen:
+press X to allow it (or Y to refuse), then type again. Unlocking with the passphrase on the console allows it
+as well. The permission ends when you close the terminal, when the vault locks, and after 10 minutes without
+use, when the vault also locks itself. `update` and `wipe` ask on the device every time. Type `setup`. It asks for:
 
 - a **recovery passphrase** (12 characters or more), which unlocks the vault from the console, and
 - a **PIN**: 8 presses of the hat's buttons, written with their letters `A`, `B`, `X` and `Y`, e.g. `ABXYYXBA`.

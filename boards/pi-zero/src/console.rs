@@ -36,6 +36,12 @@ pub trait Console {
     fn send_key_report(&mut self, _report: &Report) -> KeySend {
         KeySend::NoKeyboard
     }
+
+    /// Which terminal session this is: it changes each time a terminal closes, so whoever types
+    /// next may be someone else. A console that can't tell (a UART) stays at 0.
+    fn session(&self) -> u32 {
+        0
+    }
 }
 
 /// No console at all: nothing is typed and nothing is shown. The main loop runs with it when USB
@@ -66,6 +72,10 @@ impl<First: Console, Second: Console> Console for (First, Second) {
             KeySend::NoKeyboard => self.1.send_key_report(report),
             sent_or_busy @ (KeySend::Sent | KeySend::Busy) => sent_or_busy,
         }
+    }
+
+    fn session(&self) -> u32 {
+        self.0.session().wrapping_add(self.1.session())
     }
 }
 
@@ -249,6 +259,8 @@ mod usb {
         reported_state: UsbDeviceState,
         /// Whether a terminal had the port open (DTR) at the last poll.
         terminal: Terminal,
+        /// Terminals closed since start: [`Console::session`].
+        closed_terminals: u32,
     }
 
     /// Whether a terminal has the serial port open.
@@ -285,6 +297,7 @@ mod usb {
                 keyboard,
                 reported_state,
                 terminal: Terminal::Closed,
+                closed_terminals: 0,
             })
         }
 
@@ -313,6 +326,7 @@ mod usb {
             };
             if self.terminal == Terminal::Open && now == Terminal::Closed {
                 log::with_log(Sink::Usb, LogBuffer::discard);
+                self.closed_terminals = self.closed_terminals.wrapping_add(1);
             }
             self.terminal = now;
         }
@@ -374,6 +388,10 @@ mod usb {
                 Err(_) => KeySend::Busy,
             }
         }
+
+        fn session(&self) -> u32 {
+            self.closed_terminals
+        }
     }
 
     /// Writes the start of `pending` and returns how many log bytes that consumed. Terminals want
@@ -400,6 +418,7 @@ mod usb {
                 .debug_struct("UsbLink")
                 .field("reported_state", &self.reported_state)
                 .field("terminal", &self.terminal)
+                .field("closed_terminals", &self.closed_terminals)
                 .finish_non_exhaustive()
         }
     }

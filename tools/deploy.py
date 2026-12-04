@@ -3,7 +3,9 @@
 Usage: deploy.py APP_IMAGE
 
 1. Open the app's USB serial port (/dev/cu.usbmodempass_man*) with DTR raised, so it shows its log.
-2. Type Ctrl-C (clearing anything macOS echoed back while the port opened), then `update`, and wait for `update: ready` (the vault must be open, or not yet made).
+2. Type Ctrl-C (clearing anything macOS echoed back while the port opened), then `update`, and wait for `update: ready` (the vault must be open, or not yet made). With the vault open, a person
+   first presses X on the device to let this console use it (then `update` is typed again), and
+   in any case presses X to allow the update.
 3. Send the image (pass_man_core::image_transfer: "PMLD", length, CRC-32, then the image) and wait
    for `update: saved`: the app has written it to the SD card's app.img (the old one as app.bak).
 4. Wait for the app to restart and its port to come back.
@@ -23,6 +25,8 @@ import zlib
 
 APP_PORTS = "/dev/cu.usbmodempass_man*"
 READY_SECONDS = 10.0
+# Time for a person to press a button on the device.
+ASK_SECONDS = 60.0
 SAVED_SECONDS = 60.0
 RETURN_SECONDS = 30.0
 # TIOCMBIS on macOS: set modem lines; DTR | RTS.
@@ -73,6 +77,27 @@ def wait_for(fd, wanted, seconds, seen):
     return None, seen
 
 
+CONSOLE_ASKED = "console: allow it on the device"
+UPDATE_ASKED = "update: waiting for the device"
+ASKED = [CONSOLE_ASKED, UPDATE_ASKED]
+
+
+def through_the_device(fd, found, seen):
+    """Gets a person at the device to allow the console (then types `update` again) and the
+    update; returns what the app said last, `update: ready` if both were allowed."""
+    if found == CONSOLE_ASKED:
+        print("app: press X on the device to let this console use the open vault")
+        found, seen = wait_for(fd, ["console: allowed", "console: refused"], ASK_SECONDS, seen)
+        if found != "console: allowed":
+            return found, seen
+        write_all(fd, b"\x03update\r")
+        found, seen = wait_for(fd, [UPDATE_ASKED, "update: ready"], READY_SECONDS, seen)
+    if found == UPDATE_ASKED:
+        print("app: press X on the device to install the update")
+        found, seen = wait_for(fd, ["update: ready", "refused on the device"], ASK_SECONDS, seen)
+    return found, seen
+
+
 def send_update(port, image):
     fd = open_port(port)
     try:
@@ -81,7 +106,8 @@ def send_update(port, image):
         # Ctrl-C first: until open_port made the port raw, macOS echoed the log the app sends on
         # connecting back to it as typing (a "> " left on the line made the command "> update").
         write_all(fd, b"\x03update\r")
-        found, seen = wait_for(fd, ["update: ready", "locked", "no SD card"], READY_SECONDS, "")
+        found, seen = wait_for(fd, ASKED + ["update: ready", "locked", "no SD card"], READY_SECONDS, "")
+        found, seen = through_the_device(fd, found, seen)
         if found != "update: ready":
             print("app: did not take an update; it said:\n" + seen.strip())
             return False

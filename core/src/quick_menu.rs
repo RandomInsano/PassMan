@@ -13,6 +13,10 @@
 //! Before there is a vault ([`Gate::NeedsSetup`]) the menu runs in demo mode: a one-time notice,
 //! then the same screens over whatever demo entries the board put in the store, every header
 //! saying "demo", and no locking.
+//!
+//! The board can put a [`Question`] on the screen over whatever is there ([`QuickMenu::ask`]):
+//! the console asking for something only a person at the device may allow. Select allows it and
+//! back refuses ([`Response::Answer`]); the other keys do nothing until it is answered.
 
 use zeroize::Zeroize;
 
@@ -73,6 +77,28 @@ pub enum Response {
     Pin(Pin),
     /// Lock the vault (back, pressed on home), then [`QuickMenu::set_gate`].
     Lock,
+    /// The question on the screen was answered; the screen is back as it was (draw it).
+    Answer(Question, Answer),
+}
+
+/// Something the console asks that only a person at the device may allow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Question {
+    /// Use the open vault from the console (until the terminal closes or the vault locks).
+    UseConsole,
+    /// Install new firmware sent over the console.
+    Update,
+    /// Erase the vault and every entry in it.
+    Wipe,
+}
+
+/// How a [`Question`] was answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    /// Select: allowed.
+    Allow,
+    /// Back: refused.
+    Refuse,
 }
 
 /// Whether the menu may show entries; the board sets it with [`QuickMenu::set_gate`].
@@ -188,6 +214,8 @@ pub struct QuickMenu {
     typing_progress: Option<TypingProgress>,
     /// How far a long name in focus has scrolled.
     marquee: MarqueeClock,
+    /// A question on the screen, over the rest.
+    asking: Option<Question>,
 }
 
 /// When the text in focus came into focus, and the scrolling step drawn last.
@@ -277,7 +305,27 @@ impl QuickMenu {
             note: NoteText::EMPTY,
             typing_progress: None,
             marquee: MarqueeClock::RESTARTED,
+            asking: None,
         }
+    }
+
+    /// Puts `question` on the screen over everything else, in place of any question there was.
+    pub const fn ask(&mut self, question: Question) -> Redraw {
+        self.asking = Some(question);
+        Redraw::Needed
+    }
+
+    /// Takes the question off the screen unanswered (the console went away, say).
+    pub const fn stop_asking(&mut self) -> Redraw {
+        match self.asking.take() {
+            Some(_) => Redraw::Needed,
+            None => Redraw::NotNeeded,
+        }
+    }
+
+    /// The question on the screen, if any.
+    pub const fn question(&self) -> Option<Question> {
+        self.asking
     }
 
     /// What the menu may show now.
@@ -323,6 +371,9 @@ impl QuickMenu {
     /// is select three times. In a text item up and down scroll a line and select sends the text.
     /// In the guide up and down scroll. Back returns a level. While typing, any key asks to stop.
     pub fn press<const BYTES: usize>(&mut self, key: Key, entries: &EntryStore<BYTES>) -> Response {
+        if let Some(question) = self.asking {
+            return self.press_question(key, question);
+        }
         match self.gate {
             Gate::Open | Gate::NeedsSetup => {}
             Gate::Locked(note) => return self.press_pin(key, note),
@@ -441,6 +492,17 @@ impl QuickMenu {
     /// Whether this is demo mode.
     const fn is_demo(&self) -> bool {
         matches!(self.gate, Gate::NeedsSetup)
+    }
+
+    /// A question is on the screen: select allows, back refuses, the others do nothing.
+    const fn press_question(&mut self, key: Key, question: Question) -> Response {
+        let answer = match key {
+            Key::Select => Answer::Allow,
+            Key::Back => Answer::Refuse,
+            Key::Up | Key::Down => return Response::Unchanged,
+        };
+        self.asking = None;
+        Response::Answer(question, answer)
     }
 
     /// On the lock screen: each key adds its letter; the last press hands the PIN over.
@@ -1349,6 +1411,42 @@ mod tests {
         };
         assert_eq!(menu.press(Key::Select, &store), Response::Type(request));
         assert_eq!(request.text(&store), Some("eggs\nflour\nmilk\n"));
+    }
+
+    #[test]
+    fn a_question_covers_any_screen_until_select_or_back_answers_it() {
+        let store = Store::new();
+        let mut menu = QuickMenu::new();
+        menu.set_gate(Gate::Locked(LockNote::Ready));
+        let locked = drawn(&menu, &store);
+        assert_eq!(menu.ask(Question::Wipe), Redraw::Needed);
+        let asked = drawn(&menu, &store);
+        assert_eq!(asked.at(100, 50), CORAL, "the notice's border");
+        assert_eq!(hints_shown(&asked), [false, true, false, true]);
+        for key in [Key::Up, Key::Down] {
+            assert_eq!(menu.press(key, &store), Response::Unchanged);
+        }
+        assert_eq!(
+            menu.press(Key::Back, &store),
+            Response::Answer(Question::Wipe, Answer::Refuse)
+        );
+        assert_eq!(drawn(&menu, &store).at(100, 50), locked.at(100, 50));
+        assert_eq!(menu.pin_pad.count, 0, "no press went into the PIN");
+    }
+
+    #[test]
+    fn select_allows_a_question_and_stop_asking_takes_it_away() {
+        let store = Store::new();
+        let mut menu = QuickMenu::new();
+        menu.ask(Question::UseConsole);
+        assert_eq!(menu.question(), Some(Question::UseConsole));
+        assert_eq!(
+            menu.press(Key::Select, &store),
+            Response::Answer(Question::UseConsole, Answer::Allow)
+        );
+        menu.ask(Question::Update);
+        assert_eq!(menu.stop_asking(), Redraw::Needed);
+        assert_eq!(menu.stop_asking(), Redraw::NotNeeded);
     }
 
     /// A menu on a text item of thirty lines.

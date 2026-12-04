@@ -29,6 +29,13 @@ rustup component add llvm-tools --toolchain stable
 With the app running, `screen /dev/cu.usbmodempass_man1 115200` shows its log since boot (up to 64 KiB) and takes
 the console's commands. No extra wiring; works with the Pirate Audio fitted.
 
+A program on the computer can open the console as easily as you can, so while the vault is open the console
+must be allowed on the device first: the first thing typed brings up "Allow the console?" (X allows, Y refuses;
+type again once allowed). Unlocking with the passphrase or running `setup` on the console allows it too. The
+permission ends when the terminal closes, the vault locks, or after 10 minutes without a key pressed or a byte
+typed, when an open vault also locks itself (unless it has no secret). `update` and `wipe` ask on the device
+every time.
+
 The console works like the screen: `list` numbers the entries, typing a number opens one (the prompt becomes
 `2> `), and then a single word acts on it: `reveal`, `name`, `user`, `password`, `text`, `delete`. Each change asks
 for one thing and is saved as soon as it is typed; an empty line closes the entry. `add` makes a new login or
@@ -73,7 +80,8 @@ Then, with the Pi's **USB** port (the inner one, not PWR) connected to this mach
 
 - `tools/deploy.sh` builds the app and types `update` on the running app's USB port (`/dev/cu.usbmodempass_man1`),
   then sends the new image. The app saves it as the card's `app.img` (the old one as `app.bak`) and restarts
-  into it. The vault must be open, or not made yet: a locked app refuses updates.
+  into it. The vault must be open, or not made yet: a locked app refuses updates. Press X on the device when
+  it asks to install the update (and, with the vault open, first to allow the console).
 
 If a new build can't start, put the card in the Mac and rename `app.bak` to `app.img`.
 
