@@ -1,6 +1,8 @@
-# On a version tag (v0.1.0, v0.2.0-rc1, ...): run every check, build the SD card's boot directory
-# with tools/pi-zero-image.sh, and publish it as a zip to extract onto the card (README.md).
-# A tag with a hyphen is published as a pre-release.
+# On a version tag (v0.1.0, v0.2.0-rc1, ...): wait for CI's result on the tagged commit rather
+# than run every check a second time, then build the SD card's boot directory with
+# tools/pi-zero-image.sh and publish it as a zip to extract onto the card (README.md). The commit
+# must have been pushed to main (push main, then the tag, or both at once). A tag with a hyphen
+# is published as a pre-release.
 name: Release
 
 on:
@@ -16,16 +18,35 @@ env:
   BOARD_TOOLCHAIN: nightly-2026-09-02
 
 jobs:
-  check:
-    uses: ./.github/workflows/ci.yml
-
   release:
-    needs: check
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 75
     permissions:
       contents: write
+      actions: read
     steps:
+      # CI's run for this commit may not be listed yet when main and the tag are pushed together.
+      - name: Wait for CI on this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          run=""
+          for _ in $(seq 30); do
+            run=$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --event push --limit 1 \
+              --json databaseId --jq '.[0].databaseId // empty')
+            [ -n "$run" ] && break
+            sleep 10
+          done
+          if [ -z "$run" ]; then
+            echo "::error::CI never ran on $GITHUB_SHA: push the commit to main, then re-run this"
+            exit 1
+          fi
+          gh run watch "$run" --exit-status --interval 30 >/dev/null || {
+            echo "::error::CI failed on $GITHUB_SHA: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run"
+            exit 1
+          }
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Rust toolchains
