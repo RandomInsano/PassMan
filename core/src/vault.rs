@@ -6,7 +6,7 @@
 //! sealed under a key that Argon2id derives from it: the recovery passphrase, the PIN pressed on the
 //! device's buttons, both, or neither. With neither, the header holds the key in the clear and the
 //! vault opens by itself: the encryption then only keeps entries from being read as plain text.
-//! Wrong PINs cost a growing wait ([`pin_wait_micros`]); with a passphrase to fall back on, the
+//! Wrong PINs cost a growing wait ([`failure_wait_micros`]); with a passphrase to fall back on, the
 //! PIN's copy is dropped after [`MAX_PIN_FAILURES`]. Keys derived from secrets are zeroed once used;
 //! [`Key`] zeroes itself when dropped.
 //!
@@ -28,8 +28,11 @@ use crate::platform::{Entropy, NoEntropy};
 pub const HEADER_ID: u32 = 0;
 /// The record counting wrong PINs since the last right one.
 pub const PIN_FAILURES_ID: u32 = 1;
+/// The record counting wrong passphrases since the last right one: each costs the same growing
+/// wait as a wrong PIN ([`failure_wait_micros`]), but never turns the passphrase off.
+pub const PASSPHRASE_FAILURES_ID: u32 = 2;
 /// Wrong PINs in a row after which the PIN no longer opens a vault that has a passphrase to fall
-/// back on. A vault with only a PIN keeps it, behind [`pin_wait_micros`].
+/// back on. A vault with only a PIN keeps it, behind [`failure_wait_micros`].
 pub const MAX_PIN_FAILURES: u8 = 10;
 /// Wrong PINs in a row that cost no wait.
 pub const FREE_PIN_TRIES: u8 = 2;
@@ -169,9 +172,10 @@ pub fn create(
     Ok((header, key))
 }
 
-/// How long to wait before the next PIN after `failures` wrong ones in a row: nothing after the
-/// first [`FREE_PIN_TRIES`], then 2 s, doubling with each further wrong PIN, up to an hour.
-pub fn pin_wait_micros(failures: u8) -> u64 {
+/// How long to wait before the next PIN or passphrase after `failures` wrong ones in a row: nothing
+/// after the first [`FREE_PIN_TRIES`], then 2 s, doubling with each further wrong one, up to an
+/// hour.
+pub fn failure_wait_micros(failures: u8) -> u64 {
     let Some(extra) = failures.checked_sub(FREE_PIN_TRIES) else {
         return 0;
     };
@@ -470,13 +474,13 @@ pub fn open_entry<'sealed>(
     decode(plain).ok_or(Error::Corrupt)
 }
 
-/// The PIN failure record's stored form.
-pub const fn encode_pin_failures(failures: u8) -> [u8; 1] {
+/// A failure record's stored form (wrong PINs or wrong passphrases).
+pub const fn encode_failures(failures: u8) -> [u8; 1] {
     [failures]
 }
 
-/// Reads the PIN failure record; anything unreadable counts as the limit reached.
-pub fn decode_pin_failures(bytes: &[u8]) -> u8 {
+/// Reads a failure record; anything unreadable counts as [`MAX_PIN_FAILURES`].
+pub fn decode_failures(bytes: &[u8]) -> u8 {
     match bytes {
         [failures] => *failures,
         _ => MAX_PIN_FAILURES,
@@ -893,7 +897,7 @@ mod tests {
 
     #[test]
     fn wrong_pins_cost_a_growing_wait_after_the_first_two() {
-        let seconds = |failures| pin_wait_micros(failures) / 1_000_000;
+        let seconds = |failures| failure_wait_micros(failures) / 1_000_000;
         assert_eq!(
             [seconds(0), seconds(1), seconds(2), seconds(3), seconds(4)],
             [0, 0, 2, 4, 8]
@@ -904,8 +908,8 @@ mod tests {
 
     #[test]
     fn unreadable_pin_failure_records_count_as_the_limit() {
-        assert_eq!(decode_pin_failures(&encode_pin_failures(3)), 3);
-        assert_eq!(decode_pin_failures(&[]), MAX_PIN_FAILURES);
-        assert_eq!(decode_pin_failures(&[1, 2]), MAX_PIN_FAILURES);
+        assert_eq!(decode_failures(&encode_failures(3)), 3);
+        assert_eq!(decode_failures(&[]), MAX_PIN_FAILURES);
+        assert_eq!(decode_failures(&[1, 2]), MAX_PIN_FAILURES);
     }
 }

@@ -115,6 +115,8 @@ pub enum Access {
     Open,
     /// There is nowhere to keep a vault (no SD card): everything, and nothing is kept.
     Unsaved,
+    /// The card's vault file can't be read (damaged, or another format): only `wipe`.
+    Unreadable,
 }
 
 /// The secrets typed for the board, borrowed from the shell until [`Shell::board_done`].
@@ -1267,7 +1269,10 @@ fn kind_named(word: &str) -> Option<Kind> {
 /// Whether `verb` may run under `access`; if not, why.
 const fn allowed(access: Access, verb: &str) -> Result<(), &'static str> {
     match (access, verb.as_bytes()) {
-        (Access::NoVault, b"setup" | b"update") | (Access::Locked, b"unlock" | b"wipe") => Ok(()),
+        (Access::NoVault, b"setup" | b"update")
+        | (Access::Locked, b"unlock" | b"wipe")
+        | (Access::Unreadable, b"wipe") => Ok(()),
+        (Access::Unreadable, _) => Err("the vault can't be read (see the log): wipe erases it"),
         (Access::NoVault, b"wipe") => Err("there is no vault to erase"),
         (Access::NoVault, _) => Err("there is no vault yet: setup makes one"),
         (Access::Locked, _) => Err("locked: unlock, or enter the PIN on the device"),
@@ -1287,6 +1292,7 @@ const fn access_note(access: Access) -> &'static str {
         Access::Locked => "locked: unlock, or enter the PIN on the device\n",
         Access::Open => "",
         Access::Unsaved => "no SD card: entries are not kept\n",
+        Access::Unreadable => "the vault can't be read (see the log): wipe erases it\n",
     }
 }
 
@@ -1813,6 +1819,19 @@ mod tests {
         assert!(session.type_text("wipe\r").contains("no vault to erase"));
         session.shell.set_access(Access::Unsaved);
         assert!(session.type_text("wipe\r").contains("no SD card"));
+        assert_eq!(session.actions, [Action::Wipe]);
+    }
+
+    #[test]
+    fn an_unreadable_vault_allows_only_wipe() {
+        let mut session = Session::new();
+        session.shell.set_access(Access::Unreadable);
+        for refused in ["unlock\r", "list\r", "setup\r", "update\r"] {
+            assert!(session.type_text(refused).contains("can't be read"));
+        }
+        assert!(session.actions.is_empty());
+        session.type_text("wipe\r");
+        session.type_text("erase\r");
         assert_eq!(session.actions, [Action::Wipe]);
     }
 

@@ -14,8 +14,9 @@ use pass_man_core::entropy::Conditioned;
 use pass_man_core::entry_store::{EntryId, EntryStore, FIRST_ENTRY_ID};
 use pass_man_core::platform::Clock;
 use pass_man_core::vault::{
-    self, HEADER_ID, Header, KdfCost, Key, MAX_PIN_FAILURES, MAX_SEALED_BYTES, PIN_FAILURES_ID,
-    decode_pin_failures, encode_pin_failures, open_entry, pin_wait_micros, seal_entry,
+    self, HEADER_ID, Header, KdfCost, Key, MAX_PIN_FAILURES, MAX_SEALED_BYTES,
+    PASSPHRASE_FAILURES_ID, PIN_FAILURES_ID, decode_failures, encode_failures, failure_wait_micros,
+    open_entry, seal_entry,
 };
 
 use crate::rng::HardwareRng;
@@ -53,6 +54,9 @@ pub enum State {
     NoCard,
     /// The card has no vault yet.
     NoVault,
+    /// The card has a vault file this firmware can't read (damaged, or another format): only
+    /// wiping it is possible.
+    Unreadable,
     /// The vault is locked.
     Locked,
     /// The vault is open: its entries are in the store.
@@ -72,6 +76,11 @@ pub enum SessionError {
     Vault(vault::Error),
     /// A buffer or the Argon2 memory was already in use (cannot happen while interrupts stay off).
     Busy,
+    /// Too soon after wrong passphrases: not tried. This many seconds remain.
+    TooSoon {
+        /// Seconds until the next try.
+        seconds: u32,
+    },
 }
 
 /// How a PIN attempt went.
@@ -104,9 +113,34 @@ pub struct VaultSession {
     /// The chip's generator, health-checked and hashed: keys, salts and nonces come from here.
     rng: Conditioned<HardwareRng>,
     timer: SystemTimer,
-    /// When the next PIN may be tried (system timer microseconds): wrong PINs cost a wait,
-    /// counted from boot after a restart, so cutting the power can't skip it.
-    pin_ready_at: u64,
+    /// Whether the vault file could be read at start (or since a wipe).
+    readable: Readable,
+    pin: Throttle,
+    passphrase: Throttle,
+}
+
+/// Whether the vault file could be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Readable {
+    Yes,
+    No,
+}
+
+/// A secret that can be guessed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Guess {
+    Pin,
+    Passphrase,
+}
+
+/// Wrong tries of one secret cost a wait, counted from boot after a restart, so cutting the power
+/// can't skip it.
+#[derive(Debug, Clone, Copy)]
+struct Throttle {
+    /// The vault record counting wrong tries.
+    record: u32,
+    /// When the next try may be made (system timer microseconds).
+    ready_at: u64,
 }
 
 impl VaultSession {
@@ -119,7 +153,9 @@ impl VaultSession {
             key: None,
             rng: Conditioned::new(HardwareRng::start(timer)),
             timer,
-            pin_ready_at: 0,
+            readable: Readable::Yes,
+            pin: Throttle::new(PIN_FAILURES_ID),
+            passphrase: Throttle::new(PASSPHRASE_FAILURES_ID),
         };
         match Card::open(timer) {
             Ok(card) => {
@@ -131,14 +167,23 @@ impl VaultSession {
             Err(error) => log_line!("vault: no SD card ({error:?}); nothing will be kept"),
         }
         if let Err(error) = session.read_header(tick) {
-            log_line!("vault: can't read the vault ({error:?}); nothing will be kept");
-            session.card = None;
+            log_line!("vault: can't read the vault ({error:?}); wipe erases it");
+            session.readable = Readable::No;
         }
-        if session.state() == State::Locked {
-            let failures = session.read_failures().unwrap_or(MAX_PIN_FAILURES);
-            session.pin_ready_at = timer.now_micros().saturating_add(pin_wait_micros(failures));
-        }
+        session.restart_waits();
         session
+    }
+
+    /// A locked vault's waits after wrong tries run again from boot, as long as they were.
+    fn restart_waits(&mut self) {
+        if self.state() != State::Locked {
+            return;
+        }
+        for guess in [Guess::Pin, Guess::Passphrase] {
+            let failures = self.read_failures(guess).unwrap_or(MAX_PIN_FAILURES);
+            let now = self.timer.now_micros();
+            self.throttle(guess).start_wait(now, failures);
+        }
     }
 
     /// Opens a vault made without any secret (it needs none) and loads its entries; `None` if the
@@ -156,17 +201,17 @@ impl VaultSession {
 
     /// Seconds before the next PIN may be tried; 0 when it may now.
     pub fn pin_wait_seconds(&self) -> u32 {
-        let micros = self.pin_ready_at.saturating_sub(self.timer.now_micros());
-        u32::try_from(micros.div_ceil(1_000_000)).unwrap_or(u32::MAX)
+        self.pin.wait_seconds(self.timer.now_micros())
     }
 
     /// Where the vault stands.
     pub const fn state(&self) -> State {
-        match (&self.card, &self.header, &self.key) {
-            (None, _, _) => State::NoCard,
-            (Some(_), None, _) => State::NoVault,
-            (Some(_), Some(_), None) => State::Locked,
-            (Some(_), Some(_), Some(_)) => State::Open,
+        match (&self.card, self.readable, &self.header, &self.key) {
+            (None, _, _, _) => State::NoCard,
+            (Some(_), Readable::No, _, _) => State::Unreadable,
+            (Some(_), Readable::Yes, None, _) => State::NoVault,
+            (Some(_), Readable::Yes, Some(_), None) => State::Locked,
+            (Some(_), Readable::Yes, Some(_), Some(_)) => State::Open,
         }
     }
 
@@ -196,7 +241,7 @@ impl VaultSession {
         let (header, key) = derive(self.timer, watchdog, "making the vault", |memory| {
             vault::create(given(passphrase), given(pin), KdfCost::DEVICE, rng, memory)
         })?;
-        self.write(PIN_FAILURES_ID, &encode_pin_failures(0))?;
+        self.clear_failures()?;
         self.write(HEADER_ID, &header.encode())?;
         entries.clear();
         self.header = Some(header);
@@ -205,10 +250,12 @@ impl VaultSession {
     }
 
     /// Opens the vault with the recovery passphrase and loads its entries into `entries`; returns
-    /// how many. Clears the PIN failure count.
+    /// how many. Each try is counted as wrong on the card before it is checked, and wrong ones
+    /// cost a growing wait; a right one clears both failure counts.
     ///
     /// # Errors
-    /// [`SessionError`]; [`vault::Error::WrongSecret`] inside it for a wrong passphrase.
+    /// [`SessionError`]; [`vault::Error::WrongSecret`] inside it for a wrong passphrase,
+    /// [`SessionError::TooSoon`] while a wait runs.
     pub fn unlock_with_passphrase<const BYTES: usize>(
         &mut self,
         passphrase: &[u8],
@@ -220,11 +267,19 @@ impl VaultSession {
             .header
             .clone()
             .ok_or(SessionError::WrongState(State::NoVault))?;
+        if !header.has_passphrase() {
+            return Err(SessionError::Vault(vault::Error::NoPassphrase));
+        }
+        let failures = self.read_failures(Guess::Passphrase)?;
+        let seconds = self.passphrase.wait_seconds(self.timer.now_micros());
+        if seconds > 0 {
+            return Err(SessionError::TooSoon { seconds });
+        }
+        self.record_attempt(Guess::Passphrase, failures)?;
         let key = derive(self.timer, watchdog, "checking the passphrase", |memory| {
             header.unlock_with_passphrase(passphrase, memory)
         })?;
-        self.write(PIN_FAILURES_ID, &encode_pin_failures(0))?;
-        self.pin_ready_at = 0;
+        self.clear_failures()?;
         self.open_with(key, entries)
     }
 
@@ -254,9 +309,8 @@ impl VaultSession {
             header.with_pin(&key, given(pin), rng, memory)
         })?;
         self.write(HEADER_ID, &header.encode())?;
-        self.write(PIN_FAILURES_ID, &encode_pin_failures(0))?;
+        self.clear_failures()?;
         self.header = Some(header);
-        self.pin_ready_at = 0;
         Ok(())
     }
 
@@ -317,7 +371,9 @@ impl VaultSession {
         let card = self.card.as_ref().ok_or(SessionError::NoCard)?;
         vault_store::erase_file(card, tick).map_err(|error| SessionError::Store(error.into()))?;
         self.header = None;
-        self.pin_ready_at = 0;
+        self.readable = Readable::Yes;
+        self.pin.ready_at = 0;
+        self.passphrase.ready_at = 0;
         Ok(())
     }
 
@@ -368,11 +424,11 @@ impl VaultSession {
             .header
             .clone()
             .ok_or(SessionError::WrongState(State::NoVault))?;
-        let failures = self.read_failures()?;
+        let failures = self.read_failures(Guess::Pin)?;
         if let Some(refusal) = self.pin_refusal(&header, failures) {
             return Ok(refusal);
         }
-        let failures = self.record_pin_attempt(failures)?;
+        let failures = self.record_attempt(Guess::Pin, failures)?;
         let opened = derive(self.timer, watchdog, "checking the PIN", |memory| {
             header.unlock_with_pin(pin, memory)
         });
@@ -390,14 +446,30 @@ impl VaultSession {
 
     /// Counts the attempt as wrong on the card before it is checked, and starts the wait that
     /// follows a wrong one; returns the new count.
-    fn record_pin_attempt(&mut self, failures: u8) -> Result<u8, SessionError> {
+    fn record_attempt(&mut self, guess: Guess, failures: u8) -> Result<u8, SessionError> {
         let failures = failures.saturating_add(1);
-        self.write(PIN_FAILURES_ID, &encode_pin_failures(failures))?;
-        self.pin_ready_at = self
-            .timer
-            .now_micros()
-            .saturating_add(pin_wait_micros(failures));
+        let record = self.throttle(guess).record;
+        self.write(record, &encode_failures(failures))?;
+        let now = self.timer.now_micros();
+        self.throttle(guess).start_wait(now, failures);
         Ok(failures)
+    }
+
+    /// A right secret: no wrong tries of either, and no wait.
+    fn clear_failures(&mut self) -> Result<(), SessionError> {
+        for guess in [Guess::Pin, Guess::Passphrase] {
+            let record = self.throttle(guess).record;
+            self.write(record, &encode_failures(0))?;
+            self.throttle(guess).ready_at = 0;
+        }
+        Ok(())
+    }
+
+    const fn throttle(&mut self, guess: Guess) -> &mut Throttle {
+        match guess {
+            Guess::Pin => &mut self.pin,
+            Guess::Passphrase => &mut self.passphrase,
+        }
     }
 
     /// Acts on a checked PIN: opens the vault, or reports it wrong (turning the PIN off at the
@@ -412,8 +484,7 @@ impl VaultSession {
         let turns_off = header.has_passphrase();
         match opened {
             Ok(key) => {
-                self.write(PIN_FAILURES_ID, &encode_pin_failures(0))?;
-                self.pin_ready_at = 0;
+                self.clear_failures()?;
                 Ok(PinOutcome::Opened(self.open_with(key, entries)?))
             }
             Err(SessionError::Vault(vault::Error::WrongSecret))
@@ -483,15 +554,16 @@ impl VaultSession {
         Ok(())
     }
 
-    fn read_failures(&self) -> Result<u8, SessionError> {
+    fn read_failures(&mut self, guess: Guess) -> Result<u8, SessionError> {
+        let record = self.throttle(guess).record;
         let card = self.card.as_ref().ok_or(SessionError::NoCard)?;
-        with_buffers(|buffers| {
-            match vault_store::fetch(card, PIN_FAILURES_ID, &mut buffers.item) {
-                Ok(Some(bytes)) => Ok(decode_pin_failures(bytes)),
+        with_buffers(
+            |buffers| match vault_store::fetch(card, record, &mut buffers.item) {
+                Ok(Some(bytes)) => Ok(decode_failures(bytes)),
                 Ok(None) => Ok(0),
                 Err(error) => Err(SessionError::Store(error)),
-            }
-        })?
+            },
+        )?
     }
 
     fn write(&self, key: u32, value: &[u8]) -> Result<(), SessionError> {
@@ -507,8 +579,30 @@ impl VaultSession {
         }
         match state {
             State::NoCard => Err(SessionError::NoCard),
-            State::NoVault | State::Locked | State::Open => Err(SessionError::WrongState(state)),
+            State::NoVault | State::Unreadable | State::Locked | State::Open => {
+                Err(SessionError::WrongState(state))
+            }
         }
+    }
+}
+
+impl Throttle {
+    const fn new(record: u32) -> Self {
+        Self {
+            record,
+            ready_at: 0,
+        }
+    }
+
+    /// Seconds before the next try may be made; 0 when it may now.
+    fn wait_seconds(self, now_micros: u64) -> u32 {
+        let micros = self.ready_at.saturating_sub(now_micros);
+        u32::try_from(micros.div_ceil(1_000_000)).unwrap_or(u32::MAX)
+    }
+
+    /// Starts the wait that `failures` wrong tries in a row cost.
+    fn start_wait(&mut self, now_micros: u64, failures: u8) {
+        self.ready_at = now_micros.saturating_add(failure_wait_micros(failures));
     }
 }
 

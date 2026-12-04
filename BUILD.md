@@ -40,7 +40,7 @@ start with a card). On a card without a vault, type `setup`: it asks for a recov
 more) and a PIN (8 of the letters A, B, X, Y, as the hat's keys are marked), each typed twice; leave either empty
 for none. With a PIN, the screen asks for it at every start; with a passphrase, `unlock` on the console takes it.
 With neither, the vault opens by itself and anyone holding the card can read it. After two wrong PINs each try
-waits, from 2 s doubling up to an hour (a power cut restarts the wait); with a passphrase, ten wrong PINs turn
+waits, from 2 s doubling up to an hour (a power cut restarts the wait), and so do wrong passphrases; with a passphrase, ten wrong PINs turn
 the PIN off until `pin` sets a new one. `pin` and `passphrase` change either, or (left empty) remove it.
 `wipe` erases the whole vault, open or locked (the way out if both secrets are lost): it asks you to type the
 word `erase`, overwrites `VAULT.BIN`, and leaves a card with no vault, ready for `setup`. The SD card's own wear

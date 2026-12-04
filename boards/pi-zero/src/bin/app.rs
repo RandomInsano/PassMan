@@ -268,6 +268,7 @@ impl Board<'_> {
     fn show_vault_state(&mut self) {
         let (gate, access) = match self.vault.state() {
             State::NoCard => (Gate::Open, Access::Unsaved),
+            State::Unreadable => (Gate::Open, Access::Unreadable),
             State::NoVault => {
                 self.load_demo_entries();
                 (Gate::NeedsSetup, Access::NoVault)
@@ -522,6 +523,10 @@ impl Board<'_> {
                 Err(SessionError::Vault(vault::Error::WrongSecret)) => "wrong passphrase",
                 Err(SessionError::Vault(vault::Error::NoPassphrase)) => {
                     "this vault has no passphrase: use the PIN on the device"
+                }
+                Err(SessionError::TooSoon { seconds }) => {
+                    log_line!("vault: {seconds} s to wait before the next passphrase");
+                    "not tried: too soon after a wrong passphrase"
                 }
                 Err(error) => {
                     log_line!("vault: not opened: {error:?}");

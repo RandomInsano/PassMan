@@ -69,7 +69,8 @@ Opening the console shows the log since start-up, then a prompt. Type `setup`. I
 Each is typed twice, and either may be left empty. With a PIN, the screen asks for it at every start. With
 neither, the vault opens by itself and anyone holding the card can read it.
 
-After two wrong PINs, each try waits, starting at 2 s and doubling up to an hour. With a passphrase set, ten
+After two wrong PINs, each try waits, starting at 2 s and doubling up to an hour; wrong passphrases on
+the console cost the same waits. With a passphrase set, ten
 wrong PINs turn the PIN off until you unlock with the passphrase and set a new one with `pin`. If both are lost,
 `wipe` erases the vault so you can start again; nothing in it can be recovered.
 
