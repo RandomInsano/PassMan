@@ -1,4 +1,5 @@
-//! The BCM2835's hardware random number generator as the core's [`Entropy`].
+//! The BCM2835's hardware random number generator as the core's [`Entropy`]: raw words, which the
+//! vault only uses through `pass_man_core::entropy::Conditioned`.
 //!
 //! Start-up as the Linux `bcm2835-rng` driver does it: discard the first 0x40000 numbers (the warm-up
 //! count, written to STATUS), then enable. STATUS bits 31:24 count the words ready in DATA. A wait

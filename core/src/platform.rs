@@ -9,7 +9,8 @@ pub trait Clock {
     fn now_micros(&self) -> u64;
 }
 
-/// A source of cryptographically secure random bytes (the chip's hardware RNG).
+/// A source of random bytes: a chip's raw generator, or `entropy::Conditioned` over one (which
+/// is what keys and nonces must come from).
 pub trait Entropy {
     /// Fills `buffer` completely with random bytes.
     ///

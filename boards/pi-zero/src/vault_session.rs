@@ -10,6 +10,7 @@ use core::cell::RefCell;
 
 use argon2::Block;
 use critical_section::Mutex;
+use pass_man_core::entropy::Conditioned;
 use pass_man_core::entry_store::{EntryId, EntryStore, FIRST_ENTRY_ID};
 use pass_man_core::platform::Clock;
 use pass_man_core::vault::{
@@ -100,7 +101,8 @@ pub struct VaultSession {
     card: Option<Card>,
     header: Option<Header>,
     key: Option<Key>,
-    rng: HardwareRng,
+    /// The chip's generator, health-checked and hashed: keys, salts and nonces come from here.
+    rng: Conditioned<HardwareRng>,
     timer: SystemTimer,
     /// When the next PIN may be tried (system timer microseconds): wrong PINs cost a wait,
     /// counted from boot after a restart, so cutting the power can't skip it.
@@ -115,7 +117,7 @@ impl VaultSession {
             card: None,
             header: None,
             key: None,
-            rng: HardwareRng::start(timer),
+            rng: Conditioned::new(HardwareRng::start(timer)),
             timer,
             pin_ready_at: 0,
         };
