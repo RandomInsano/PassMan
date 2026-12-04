@@ -50,8 +50,8 @@ whatever box you clicked.
 
 4. **Eject the card**, put it in the Pi, fit the Pirate Audio hat and connect the USB port to your computer.
 
-The screen lights about 1.3 s after power-on. On the first start pass_man makes an empty 4 MiB `VAULT.BIN` on
-the card and runs in **demo mode** (a sample login and text item, "demo" in each header) until you set up a vault.
+The screen lights about 1.3 s after power-on. On the first start pass_man makes two empty 4 MiB vault files,
+`VAULT.BIN` and `VAULT2.BIN`, on the card and runs in **demo mode** (a sample login and text item, "demo" in each header) until you set up a vault.
 
 ## Setting up the vault
 
@@ -71,7 +71,9 @@ neither, the vault opens by itself and anyone holding the card can read it.
 
 After two wrong PINs, each try waits, starting at 2 s and doubling up to an hour; wrong passphrases on
 the console cost the same waits. With a passphrase set, ten
-wrong PINs turn the PIN off until you unlock with the passphrase and set a new one with `pin`. If both are lost,
+wrong PINs turn the PIN off until you unlock with the passphrase and set a new one with `pin`.
+`pin` and `passphrase` change a secret (or remove it, left empty); each also asks for the other secret as it is
+now, then seals the vault under a new key and erases the old copy. If both are lost,
 `wipe` erases the vault so you can start again; nothing in it can be recovered.
 
 Then add entries: `add` makes a login (name, username, password) or a text item (several lines; end it with a
@@ -113,7 +115,7 @@ The hat covers the whole header, so nothing else needs wiring. The UART pins (GP
 ## Updating
 
 With a release zip: copy the new `app.img` over the old one on the card (keep the old one as `app.bak` if you
-like). Your vault, `VAULT.BIN`, stays as it is.
+like). Your vault, in `VAULT.BIN` or `VAULT2.BIN`, stays as it is.
 
 When building from source, `tools/deploy.sh` sends a new build over USB while the vault is open (see
 [BUILD.md](BUILD.md#deploying-over-usb)). The app saves the old image as `app.bak`. If a new build won't start, put
@@ -121,8 +123,9 @@ the card in a computer and rename `app.bak` to `app.img`.
 
 ## Backing up
 
-The whole vault is the file `VAULT.BIN` on the card; it is encrypted (Argon2id and XChaCha20-Poly1305). Copying it
-somewhere safe is a backup. A copy can be attacked offline, though, and an 8-button PIN alone is weak against that:
+The whole vault is in `VAULT.BIN` or `VAULT2.BIN` on the card (it moves between them when a secret changes or an
+entry is deleted); it is encrypted (Argon2id and XChaCha20-Poly1305). Copying both somewhere safe is a backup. A backup made before you change a secret
+still opens with the old one, so replace old backups after a change. A copy can be attacked offline, though, and an 8-button PIN alone is weak against that:
 the device's waits protect only the card in the device. A long recovery passphrase is what protects a copy.
 
 ## Building from source

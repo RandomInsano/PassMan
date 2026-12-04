@@ -1,10 +1,19 @@
-//! The vault on this board: the SD card's `VAULT.BIN` ([`crate::vault_store`]), the keys and
-//! formats of `pass_man_core::vault`, the hardware RNG, and the memory Argon2id works in.
+//! The vault on this board: one of the SD card's two vault files ([`crate::vault_store`]), the
+//! keys and formats of `pass_man_core::vault`, the hardware RNG, and the memory Argon2id works in.
 //!
 //! While the vault is open the session holds its key and the entries are decrypted in the
 //! caller's store; locking drops the key and zeroes the store. Each change to an entry is sealed
-//! and written at once. A PIN attempt is recorded as a failure on the card before it is checked,
-//! and the record cleared only if it was right, so cutting the power can't buy extra tries.
+//! and written at once. A PIN or passphrase attempt is recorded as a failure on the card before it
+//! is checked, and the record cleared only if it was right, so cutting the power can't buy extra
+//! tries.
+//!
+//! The map keeps a replaced value's bytes until their page is reused, so an old header (sealing
+//! the key under a secret given up, or holding it in the clear) and deleted entries would stay on
+//! the card. A change of secret therefore makes a new vault key, and it, deleting an entry, and
+//! finding old copies of the header when the vault opens all write the vault afresh into the other
+//! file ([`VaultSession::rewrite`]), header last, then erase the old file's used pages. At start
+//! the newer complete file (the one with a header, of the higher generation) is the vault, and the
+//! other is erased: an older vault, or a rewrite that a power cut stopped.
 
 use core::cell::RefCell;
 
@@ -13,16 +22,17 @@ use critical_section::Mutex;
 use pass_man_core::entropy::Conditioned;
 use pass_man_core::entry_store::{EntryId, EntryStore, FIRST_ENTRY_ID};
 use pass_man_core::platform::Clock;
+use pass_man_core::shell::{Presence, Protection};
 use pass_man_core::vault::{
     self, HEADER_ID, Header, KdfCost, Key, MAX_PIN_FAILURES, MAX_SEALED_BYTES,
-    PASSPHRASE_FAILURES_ID, PIN_FAILURES_ID, decode_failures, encode_failures, failure_wait_micros,
-    open_entry, seal_entry,
+    PASSPHRASE_FAILURES_ID, PIN_FAILURES_ID, decode_failures, decode_header_record,
+    encode_failures, encode_header_record, failure_wait_micros, open_entry, seal_entry,
 };
 
 use crate::rng::HardwareRng;
 use crate::storage::Card;
 use crate::timer::SystemTimer;
-use crate::vault_store::{self, StoreError};
+use crate::vault_store::{self, StoreError, VaultFile};
 use crate::watchdog::Watchdog;
 
 /// Argon2id's memory, in 1 KiB blocks: [`KdfCost::DEVICE`]'s.
@@ -81,6 +91,29 @@ pub enum SessionError {
         /// Seconds until the next try.
         seconds: u32,
     },
+    /// The vault can't be written afresh: stored entries that could not be opened would be lost.
+    /// Nothing was changed.
+    WouldLoseEntries,
+}
+
+/// A change of secret, with the other secret as it is now (empty if the vault has none), which
+/// proves it is known and is sealed again under the new vault key.
+#[derive(Clone, Copy)]
+pub enum SecretChange<'secret> {
+    /// A new PIN, or none for an empty one.
+    Pin {
+        /// The new PIN.
+        new: &'secret [u8],
+        /// The vault's passphrase now.
+        passphrase: &'secret [u8],
+    },
+    /// A new passphrase, or none for an empty one.
+    Passphrase {
+        /// The new passphrase.
+        new: &'secret [u8],
+        /// The vault's PIN now.
+        pin: &'secret [u8],
+    },
 }
 
 /// How a PIN attempt went.
@@ -108,6 +141,11 @@ pub enum PinOutcome {
 #[derive(Debug)]
 pub struct VaultSession {
     card: Option<Card>,
+    /// The file the vault is in, and that file's generation.
+    file: VaultFile,
+    generation: u32,
+    /// Whether stored entries could not be opened when the vault last opened.
+    unopened: Unopened,
     header: Option<Header>,
     key: Option<Key>,
     /// The chip's generator, health-checked and hashed: keys, salts and nonces come from here.
@@ -117,6 +155,24 @@ pub struct VaultSession {
     readable: Readable,
     pin: Throttle,
     passphrase: Throttle,
+}
+
+/// What [`VaultSession::rewrite`] writes.
+struct Fresh<'contents, const BYTES: usize> {
+    header: &'contents Header,
+    key: &'contents Key,
+    entries: &'contents EntryStore<BYTES>,
+    generation: u32,
+    /// Each failure record and its count.
+    failures: [(u32, u8); 2],
+}
+
+/// Whether every stored entry opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unopened {
+    None,
+    /// Some could not: writing the vault afresh would lose them.
+    Some,
 }
 
 /// Whether the vault file could be read.
@@ -149,6 +205,9 @@ impl VaultSession {
     pub fn start(timer: SystemTimer, tick: impl FnMut()) -> Self {
         let mut session = Self {
             card: None,
+            file: VaultFile::First,
+            generation: 0,
+            unopened: Unopened::None,
             header: None,
             key: None,
             rng: Conditioned::new(HardwareRng::start(timer)),
@@ -166,7 +225,7 @@ impl VaultSession {
             }
             Err(error) => log_line!("vault: no SD card ({error:?}); nothing will be kept"),
         }
-        if let Err(error) = session.read_header(tick) {
+        if let Err(error) = session.find_vault(tick) {
             log_line!("vault: can't read the vault ({error:?}); wipe erases it");
             session.readable = Readable::No;
         }
@@ -191,12 +250,13 @@ impl VaultSession {
     pub fn open_unprotected<const BYTES: usize>(
         &mut self,
         entries: &mut EntryStore<BYTES>,
+        watchdog: &mut Watchdog,
     ) -> Option<Result<usize, SessionError>> {
         if self.state() != State::Locked {
             return None;
         }
         let key = self.header.as_ref()?.unlock_unprotected()?;
-        Some(self.open_with(key, entries))
+        Some(self.open_with(key, entries, watchdog))
     }
 
     /// Seconds before the next PIN may be tried; 0 when it may now.
@@ -225,6 +285,18 @@ impl VaultSession {
         self.header.as_ref().is_some_and(Header::has_pin)
     }
 
+    /// Which secrets the vault has, for the console.
+    pub fn protection(&self) -> Protection {
+        let presence = |has: fn(&Header) -> bool| match self.header.as_ref().map(has) {
+            Some(true) => Presence::Present,
+            Some(false) | None => Presence::Absent,
+        };
+        Protection {
+            passphrase: presence(Header::has_passphrase),
+            pin: presence(Header::has_pin),
+        }
+    }
+
     /// Makes the vault under each secret given (none for an empty one) and opens it, empty.
     ///
     /// # Errors
@@ -242,7 +314,7 @@ impl VaultSession {
             vault::create(given(passphrase), given(pin), KdfCost::DEVICE, rng, memory)
         })?;
         self.clear_failures()?;
-        self.write(HEADER_ID, &header.encode())?;
+        self.write(HEADER_ID, &encode_header_record(self.generation, &header))?;
         entries.clear();
         self.header = Some(header);
         self.key = Some(key);
@@ -270,17 +342,8 @@ impl VaultSession {
         if !header.has_passphrase() {
             return Err(SessionError::Vault(vault::Error::NoPassphrase));
         }
-        let failures = self.read_failures(Guess::Passphrase)?;
-        let seconds = self.passphrase.wait_seconds(self.timer.now_micros());
-        if seconds > 0 {
-            return Err(SessionError::TooSoon { seconds });
-        }
-        self.record_attempt(Guess::Passphrase, failures)?;
-        let key = derive(self.timer, watchdog, "checking the passphrase", |memory| {
-            header.unlock_with_passphrase(passphrase, memory)
-        })?;
-        self.clear_failures()?;
-        self.open_with(key, entries)
+        let key = self.check_secret(&header, Guess::Passphrase, passphrase, watchdog)?;
+        self.open_with(key, entries, watchdog)
     }
 
     /// Tries `pin`: records a failure first, then opens the vault and loads its entries if it is
@@ -297,40 +360,90 @@ impl VaultSession {
         }
     }
 
-    /// Seals `pin` as the new PIN (turning it back on), or drops the PIN for an empty one, and
-    /// clears the failure count. Dropping the last secret leaves the vault opening by itself.
+    /// Changes a secret: checks the other one as it is now (with the same counted tries and waits
+    /// as opening the vault), makes a new vault key sealed under the secrets as they will be, and
+    /// writes the vault afresh with it. Dropping the last secret leaves the vault opening by
+    /// itself.
     ///
     /// # Errors
-    /// [`SessionError`] if the vault isn't open or writing fails.
-    pub fn set_pin(&mut self, pin: &[u8], watchdog: &mut Watchdog) -> Result<(), SessionError> {
-        let (header, key) = self.open_header_and_key()?;
+    /// [`SessionError`] if the vault isn't open, the other secret is wrong
+    /// ([`vault::Error::WrongSecret`]) or waiting, the new one is refused, or writing fails; the
+    /// vault is then as it was.
+    pub fn change_secret<const BYTES: usize>(
+        &mut self,
+        change: SecretChange<'_>,
+        entries: &EntryStore<BYTES>,
+        watchdog: &mut Watchdog,
+    ) -> Result<(), SessionError> {
+        let (header, _key) = self.open_header_and_key()?;
+        if self.unopened == Unopened::Some {
+            return Err(SessionError::WouldLoseEntries);
+        }
+        let (passphrase, pin) = match change {
+            SecretChange::Pin { new, passphrase } => {
+                let kept = self.keep_secret(&header, Guess::Passphrase, passphrase, watchdog)?;
+                (kept, given(new))
+            }
+            SecretChange::Passphrase { new, pin } => {
+                let kept = self.keep_secret(&header, Guess::Pin, pin, watchdog)?;
+                (given(new), kept)
+            }
+        };
         let rng = &mut self.rng;
-        let header = derive(self.timer, watchdog, "sealing the PIN", |memory| {
-            header.with_pin(&key, given(pin), rng, memory)
+        let (header, key) = derive(self.timer, watchdog, "sealing a new vault key", |memory| {
+            vault::create(passphrase, pin, KdfCost::DEVICE, rng, memory)
         })?;
-        self.write(HEADER_ID, &header.encode())?;
-        self.clear_failures()?;
+        self.rewrite(&header, &key, entries, watchdog)?;
         self.header = Some(header);
+        self.key = Some(key);
         Ok(())
     }
 
-    /// Seals `passphrase` as the new recovery passphrase, or drops it for an empty one.
-    ///
-    /// # Errors
-    /// [`SessionError`] if the vault isn't open, the passphrase is too short, or writing fails.
-    pub fn set_passphrase(
+    /// The vault's `guess` secret as it is now, checked, to seal again; `None` if it has none.
+    fn keep_secret<'secret>(
         &mut self,
-        passphrase: &[u8],
+        header: &Header,
+        guess: Guess,
+        secret: &'secret [u8],
         watchdog: &mut Watchdog,
-    ) -> Result<(), SessionError> {
-        let (header, key) = self.open_header_and_key()?;
-        let rng = &mut self.rng;
-        let header = derive(self.timer, watchdog, "sealing the passphrase", |memory| {
-            header.with_passphrase(&key, given(passphrase), rng, memory)
-        })?;
-        self.write(HEADER_ID, &header.encode())?;
-        self.header = Some(header);
-        Ok(())
+    ) -> Result<Option<&'secret [u8]>, SessionError> {
+        let present = match guess {
+            Guess::Pin => header.has_pin(),
+            Guess::Passphrase => header.has_passphrase(),
+        };
+        if !present {
+            return Ok(None);
+        }
+        self.check_secret(header, guess, secret, watchdog)?;
+        Ok(Some(secret))
+    }
+
+    /// Checks `secret` against the header's `guess` slot: counted as wrong on the card first,
+    /// refused while a wait runs, and both counts cleared if it is right.
+    fn check_secret(
+        &mut self,
+        header: &Header,
+        guess: Guess,
+        secret: &[u8],
+        watchdog: &mut Watchdog,
+    ) -> Result<Key, SessionError> {
+        let failures = self.read_failures(guess)?;
+        let seconds = self.throttle(guess).wait_seconds(self.timer.now_micros());
+        if seconds > 0 {
+            return Err(SessionError::TooSoon { seconds });
+        }
+        self.record_attempt(guess, failures)?;
+        let key = derive(
+            self.timer,
+            watchdog,
+            guess.checking(),
+            |memory| match guess {
+                Guess::Pin => header.unlock_with_pin(secret, memory),
+                Guess::Passphrase => header.unlock_with_passphrase(secret, memory),
+            },
+        )?;
+        self.clear_failures()?;
+        Ok(key)
     }
 
     /// Whether the vault, as it now stands, opens without any secret.
@@ -354,9 +467,9 @@ impl VaultSession {
         entries.clear();
     }
 
-    /// Erases the vault: drops the key, zeroes the entries and overwrites the vault file, so there
-    /// is no vault any more (as on a fresh card). Works locked or open. `tick` is called while the
-    /// 4 MiB are written, to feed the watchdog.
+    /// Erases the vault: drops the key, zeroes the entries and overwrites both vault files, so
+    /// there is no vault any more (as on a fresh card). Works locked or open. `tick` is called
+    /// while the 8 MiB are written, to feed the watchdog.
     ///
     /// # Errors
     /// [`SessionError`] if there is no card or writing fails; the memory is cleared anyway, and
@@ -364,13 +477,18 @@ impl VaultSession {
     pub fn wipe<const BYTES: usize>(
         &mut self,
         entries: &mut EntryStore<BYTES>,
-        tick: impl FnMut(),
+        mut tick: impl FnMut(),
     ) -> Result<(), SessionError> {
         self.key = None;
         entries.clear();
         let card = self.card.as_ref().ok_or(SessionError::NoCard)?;
-        vault_store::erase_file(card, tick).map_err(|error| SessionError::Store(error.into()))?;
+        for file in VaultFile::BOTH {
+            vault_store::erase_file(card, file, &mut tick).map_err(StoreError::from)?;
+        }
         self.header = None;
+        self.file = VaultFile::First;
+        self.generation = 0;
+        self.unopened = Unopened::None;
         self.readable = Readable::Yes;
         self.pin.ready_at = 0;
         self.passphrase.ready_at = 0;
@@ -398,19 +516,115 @@ impl VaultSession {
             let length =
                 seal_entry(key, id, &entry, rng, &mut buffers.open).map_err(SessionError::Vault)?;
             let sealed = buffers.open.get(..length).unwrap_or_default();
-            vault_store::store(card, id.0, sealed, &mut buffers.item).map_err(SessionError::Store)
+            vault_store::store(card, self.file, id.0, sealed, &mut buffers.item)
+                .map_err(SessionError::Store)
         })?
     }
 
-    /// Removes the entry with `id` from the card.
+    /// Removes the entry with `id`, already gone from `entries`, from the card: the vault is
+    /// written afresh without it, so its sealed copies are erased too. If that can't be done (some
+    /// stored entries could not be opened), the entry is only marked removed.
     ///
     /// # Errors
     /// [`SessionError`] if the vault isn't open or writing fails.
-    pub fn forget(&mut self, id: EntryId) -> Result<(), SessionError> {
-        self.expect_state(State::Open)?;
+    pub fn forget<const BYTES: usize>(
+        &mut self,
+        id: EntryId,
+        entries: &EntryStore<BYTES>,
+        watchdog: &mut Watchdog,
+    ) -> Result<(), SessionError> {
+        let (header, key) = self.open_header_and_key()?;
+        match self.rewrite(&header, &key, entries, watchdog) {
+            Err(SessionError::WouldLoseEntries) => {
+                log_line!(
+                    "vault: entry {} only marked removed: some entries can't be opened",
+                    id.0
+                );
+                let card = self.card.as_ref().ok_or(SessionError::NoCard)?;
+                with_buffers(|buffers| {
+                    vault_store::remove(card, self.file, id.0, &mut buffers.item)
+                })?
+                .map_err(SessionError::Store)
+            }
+            other => other,
+        }
+    }
+
+    /// Writes the vault afresh into the other file: the failure counts, every entry in `entries`
+    /// sealed under `key`, and `header` last (with the next generation), which makes that file the
+    /// vault. Then erases the old file's used pages, and with them every stale copy.
+    ///
+    /// # Errors
+    /// [`SessionError::WouldLoseEntries`] if stored entries could not be opened (nothing is
+    /// written), or the card's error; until the header is written the vault stays where it was.
+    fn rewrite<const BYTES: usize>(
+        &mut self,
+        header: &Header,
+        key: &Key,
+        entries: &EntryStore<BYTES>,
+        watchdog: &mut Watchdog,
+    ) -> Result<(), SessionError> {
+        if self.unopened == Unopened::Some {
+            return Err(SessionError::WouldLoseEntries);
+        }
+        let fresh = Fresh {
+            header,
+            key,
+            entries,
+            generation: self
+                .generation
+                .checked_add(1)
+                .ok_or(SessionError::Vault(vault::Error::Corrupt))?,
+            failures: [
+                (PIN_FAILURES_ID, self.read_failures(Guess::Pin)?),
+                (
+                    PASSPHRASE_FAILURES_ID,
+                    self.read_failures(Guess::Passphrase)?,
+                ),
+            ],
+        };
+        let mut tick = || watchdog.feed(crate::HANG_TIMEOUT_MICROS);
+        let old = self.file;
+        self.fill(old.other(), &fresh, &mut tick)?;
+        self.file = old.other();
+        self.generation = fresh.generation;
         let card = self.card.as_ref().ok_or(SessionError::NoCard)?;
-        with_buffers(|buffers| vault_store::remove(card, id.0, &mut buffers.item))?
-            .map_err(SessionError::Store)
+        match vault_store::purge(card, old, &mut tick) {
+            Ok(pages) => log_line!("vault: written afresh; {pages} old pages erased"),
+            Err(error) => log_line!("vault: written afresh, but the old file remains: {error:?}"),
+        }
+        Ok(())
+    }
+
+    /// Erases `file`, then writes `fresh` into it, header last.
+    fn fill<const BYTES: usize>(
+        &mut self,
+        file: VaultFile,
+        fresh: &Fresh<'_, BYTES>,
+        tick: &mut impl FnMut(),
+    ) -> Result<(), SessionError> {
+        let card = self.card.as_ref().ok_or(SessionError::NoCard)?;
+        vault_store::purge(card, file, &mut *tick).map_err(StoreError::from)?;
+        let rng = &mut self.rng;
+        with_buffers(|buffers| {
+            let Buffers { item, open } = buffers;
+            vault_store::write_all(card, file, item, |put| {
+                for (record, count) in fresh.failures {
+                    put(record, &encode_failures(count))?;
+                }
+                for (id, entry) in fresh.entries.records() {
+                    let length = seal_entry(fresh.key, id, &entry, rng, open.as_mut_slice())
+                        .map_err(SessionError::Vault)?;
+                    put(id.0, open.get(..length).unwrap_or_default())?;
+                    tick();
+                }
+                put(
+                    HEADER_ID,
+                    &encode_header_record(fresh.generation, fresh.header),
+                )?;
+                Ok::<(), SessionError>(())
+            })
+        })?
     }
 
     fn try_pin<const BYTES: usize>(
@@ -432,7 +646,16 @@ impl VaultSession {
         let opened = derive(self.timer, watchdog, "checking the PIN", |memory| {
             header.unlock_with_pin(pin, memory)
         });
-        self.pin_checked(opened, &header, failures, entries)
+        match opened {
+            Ok(key) => {
+                self.clear_failures()?;
+                Ok(PinOutcome::Opened(self.open_with(key, entries, watchdog)?))
+            }
+            Err(SessionError::Vault(vault::Error::WrongSecret)) => {
+                self.pin_wrong(&header, failures)
+            }
+            Err(other) => Err(other),
+        }
     }
 
     /// Why no PIN may be tried now, if so: none set, turned off, or a wait running.
@@ -472,93 +695,145 @@ impl VaultSession {
         }
     }
 
-    /// Acts on a checked PIN: opens the vault, or reports it wrong (turning the PIN off at the
-    /// limit when a passphrase can stand in).
-    fn pin_checked<const BYTES: usize>(
-        &mut self,
-        opened: Result<Key, SessionError>,
-        header: &Header,
-        failures: u8,
-        entries: &mut EntryStore<BYTES>,
-    ) -> Result<PinOutcome, SessionError> {
+    /// Reports a wrong PIN, turning the PIN off at the limit when a passphrase can stand in.
+    fn pin_wrong(&mut self, header: &Header, failures: u8) -> Result<PinOutcome, SessionError> {
         let turns_off = header.has_passphrase();
-        match opened {
-            Ok(key) => {
-                self.clear_failures()?;
-                Ok(PinOutcome::Opened(self.open_with(key, entries)?))
-            }
-            Err(SessionError::Vault(vault::Error::WrongSecret))
-                if turns_off && failures >= MAX_PIN_FAILURES =>
-            {
-                self.turn_pin_off(header)?;
-                Ok(PinOutcome::Off)
-            }
-            Err(SessionError::Vault(vault::Error::WrongSecret)) => Ok(PinOutcome::Wrong {
-                tries_left: turns_off.then(|| MAX_PIN_FAILURES.saturating_sub(failures)),
-            }),
-            Err(other) => Err(other),
+        if turns_off && failures >= MAX_PIN_FAILURES {
+            self.turn_pin_off(header)?;
+            return Ok(PinOutcome::Off);
         }
+        Ok(PinOutcome::Wrong {
+            tries_left: turns_off.then(|| MAX_PIN_FAILURES.saturating_sub(failures)),
+        })
     }
 
     fn turn_pin_off(&mut self, header: &Header) -> Result<(), SessionError> {
         let header = header.without_pin().map_err(SessionError::Vault)?;
-        self.write(HEADER_ID, &header.encode())?;
+        self.write(HEADER_ID, &encode_header_record(self.generation, &header))?;
         self.header = Some(header);
         log_line!("vault: too many wrong PINs; the PIN is off until the passphrase sets a new one");
         Ok(())
     }
 
-    /// Keeps `key` and loads every entry it opens into `entries`; returns how many.
+    /// Keeps `key` and loads every entry it opens into `entries`; returns how many. If the file
+    /// holds old copies of the header, writes the vault afresh to be rid of them.
     fn open_with<const BYTES: usize>(
         &mut self,
         key: Key,
         entries: &mut EntryStore<BYTES>,
+        watchdog: &mut Watchdog,
     ) -> Result<usize, SessionError> {
-        let card = self.card.as_ref().ok_or(SessionError::NoCard)?;
-        entries.clear();
-        let mut unreadable: u32 = 0;
-        let loaded = with_buffers(|buffers| {
-            let Buffers { item, open } = buffers;
-            vault_store::for_each(card, item, |id, sealed| {
-                if id >= FIRST_ENTRY_ID && !load_entry(&key, id, sealed, open, entries) {
-                    unreadable = unreadable.saturating_add(1);
-                }
-            })
-        })
-        .and_then(|walked| walked.map_err(SessionError::Store));
-        if let Err(error) = loaded {
-            // Some entries may be open in the store already: a locked vault holds none.
-            entries.clear();
-            return Err(error);
-        }
-        if unreadable > 0 {
-            log_line!("vault: {unreadable} stored entries could not be opened and were skipped");
+        let (headers, failed) = match self.load_entries(&key, entries) {
+            Ok(counts) => counts,
+            Err(error) => {
+                // Some entries may be open in the store already: a locked vault holds none.
+                entries.clear();
+                return Err(error);
+            }
+        };
+        self.unopened = if failed > 0 {
+            self.count_unopened(entries)?
+        } else {
+            Unopened::None
+        };
+        let header = self.header.clone();
+        if headers > 1
+            && let Some(header) = header
+            && let Err(error) = self.rewrite(&header, &key, entries, watchdog)
+        {
+            log_line!("vault: old copies of the header are still on the card: {error:?}");
         }
         self.key = Some(key);
         Ok(entries.len())
     }
 
-    fn read_header(&mut self, tick: impl FnMut()) -> Result<(), SessionError> {
+    /// Loads every entry `key` opens into `entries`; returns how many copies of the header the
+    /// file holds (old ones stay until their page is reused) and how many entry copies failed.
+    fn load_entries<const BYTES: usize>(
+        &self,
+        key: &Key,
+        entries: &mut EntryStore<BYTES>,
+    ) -> Result<(u32, u32), SessionError> {
+        let card = self.card.as_ref().ok_or(SessionError::NoCard)?;
+        entries.clear();
+        let mut headers: u32 = 0;
+        let mut failed: u32 = 0;
+        with_buffers(|buffers| {
+            let Buffers { item, open } = buffers;
+            vault_store::for_each(card, self.file, item, |id, sealed| {
+                if id == HEADER_ID {
+                    headers = headers.saturating_add(1);
+                } else if id >= FIRST_ENTRY_ID && !load_entry(key, id, sealed, open, entries) {
+                    failed = failed.saturating_add(1);
+                }
+            })
+        })?
+        .map_err(SessionError::Store)?;
+        Ok((headers, failed))
+    }
+
+    /// Whether some stored entry is not in `entries` (its newest copy could not be opened, not
+    /// just an older one).
+    fn count_unopened<const BYTES: usize>(
+        &self,
+        entries: &EntryStore<BYTES>,
+    ) -> Result<Unopened, SessionError> {
+        let card = self.card.as_ref().ok_or(SessionError::NoCard)?;
+        let mut missing: u32 = 0;
+        with_buffers(|buffers| {
+            vault_store::for_each(card, self.file, &mut buffers.item, |id, _| {
+                if id >= FIRST_ENTRY_ID && entries.position_of(EntryId(id)).is_none() {
+                    missing = missing.saturating_add(1);
+                }
+            })
+        })?
+        .map_err(SessionError::Store)?;
+        if missing == 0 {
+            return Ok(Unopened::None);
+        }
+        log_line!("vault: some stored entries could not be opened and were skipped");
+        Ok(Unopened::Some)
+    }
+
+    /// Finds the vault: makes both files if missing, takes the newer complete one, and erases the
+    /// other (an older vault, or a rewrite cut short).
+    fn find_vault(&mut self, mut tick: impl FnMut()) -> Result<(), SessionError> {
         let Some(card) = self.card.as_ref() else {
             return Ok(());
         };
-        vault_store::ensure_file(card, tick).map_err(|error| SessionError::Store(error.into()))?;
-        let header = with_buffers(|buffers| {
-            match vault_store::fetch(card, HEADER_ID, &mut buffers.item) {
-                Ok(Some(bytes)) => Header::decode(bytes).map(Some).map_err(SessionError::Vault),
-                Ok(None) => Ok(None),
-                Err(error) => Err(SessionError::Store(error)),
-            }
-        })??;
-        self.header = header;
+        for file in VaultFile::BOTH {
+            vault_store::ensure_file(card, file, &mut tick).map_err(StoreError::from)?;
+        }
+        let first = read_header_record(card, VaultFile::First)?;
+        let second = read_header_record(card, VaultFile::Second)?;
+        let (file, found) = match (first, second) {
+            (Some(first), Some(second)) if second.0 > first.0 => (VaultFile::Second, Some(second)),
+            (Some(first), _) => (VaultFile::First, Some(first)),
+            (None, second) => (VaultFile::Second, second),
+        };
+        let file = if found.is_some() {
+            file
+        } else {
+            VaultFile::First
+        };
+        let pages = vault_store::purge(card, file.other(), &mut tick).map_err(StoreError::from)?;
+        if pages > 0 {
+            log_line!("vault: erased {pages} pages of {}", file.other().name());
+        }
+        self.file = file;
+        if let Some((generation, header)) = found {
+            self.generation = generation;
+            self.header = Some(header);
+        }
         Ok(())
     }
 
     fn read_failures(&mut self, guess: Guess) -> Result<u8, SessionError> {
         let record = self.throttle(guess).record;
         let card = self.card.as_ref().ok_or(SessionError::NoCard)?;
+        let file = self.file;
         with_buffers(
-            |buffers| match vault_store::fetch(card, record, &mut buffers.item) {
+            |buffers| match vault_store::fetch(card, file, record, &mut buffers.item) {
                 Ok(Some(bytes)) => Ok(decode_failures(bytes)),
                 Ok(None) => Ok(0),
                 Err(error) => Err(SessionError::Store(error)),
@@ -568,7 +843,7 @@ impl VaultSession {
 
     fn write(&self, key: u32, value: &[u8]) -> Result<(), SessionError> {
         let card = self.card.as_ref().ok_or(SessionError::NoCard)?;
-        with_buffers(|buffers| vault_store::store(card, key, value, &mut buffers.item))?
+        with_buffers(|buffers| vault_store::store(card, self.file, key, value, &mut buffers.item))?
             .map_err(SessionError::Store)
     }
 
@@ -583,6 +858,32 @@ impl VaultSession {
                 Err(SessionError::WrongState(state))
             }
         }
+    }
+}
+
+/// Never shows the secrets.
+impl core::fmt::Debug for SecretChange<'_> {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter.write_str(match self {
+            Self::Pin { .. } => "SecretChange::Pin(..)",
+            Self::Passphrase { .. } => "SecretChange::Passphrase(..)",
+        })
+    }
+}
+
+impl Guess {
+    /// What checking it is called in the log.
+    const fn checking(self) -> &'static str {
+        match self {
+            Self::Pin => "checking the PIN",
+            Self::Passphrase => "checking the passphrase",
+        }
+    }
+}
+
+impl From<StoreError> for SessionError {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
     }
 }
 
@@ -627,6 +928,19 @@ fn derive<Output>(
     log_line!("vault: {what} took {millis} ms");
     watchdog.feed(crate::HANG_TIMEOUT_MICROS);
     result
+}
+
+/// The generation and header in `file`, if it has a header (it is then complete).
+fn read_header_record(card: &Card, file: VaultFile) -> Result<Option<(u32, Header)>, SessionError> {
+    with_buffers(
+        |buffers| match vault_store::fetch(card, file, HEADER_ID, &mut buffers.item) {
+            Ok(Some(bytes)) => decode_header_record(bytes)
+                .map(Some)
+                .map_err(SessionError::Vault),
+            Ok(None) => Ok(None),
+            Err(error) => Err(SessionError::Store(error)),
+        },
+    )?
 }
 
 /// A secret as typed: empty means none.

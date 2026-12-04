@@ -87,10 +87,11 @@ pub enum Action {
     /// Open the vault with the passphrase in [`Shell::secrets`], then call [`Shell::board_done`].
     Unlock,
     /// Seal the PIN in [`Shell::secrets`] as the new PIN (none if empty), then call
-    /// [`Shell::board_done`].
+    /// [`Shell::board_done`]. When the vault has a passphrase ([`Shell::set_protection`]), the
+    /// secrets' passphrase is the current one, typed to prove it is known.
     NewPin,
     /// Seal the passphrase in [`Shell::secrets`] as the new one (none if empty), then call
-    /// [`Shell::board_done`].
+    /// [`Shell::board_done`]. When the vault has a PIN, the secrets' PIN is the current one.
     NewPassphrase,
     /// Lock the vault, then call [`Shell::board_done`] and [`Shell::set_access`].
     Lock,
@@ -119,6 +120,25 @@ pub enum Access {
     Unreadable,
 }
 
+/// Which secrets the vault has: `pin` and `passphrase` ask for the current other one, which the
+/// board needs to seal the vault afresh. The board sets it with [`Shell::set_protection`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Protection {
+    /// Whether there is a recovery passphrase.
+    pub passphrase: Presence,
+    /// Whether there is a PIN.
+    pub pin: Presence,
+}
+
+/// Whether a secret is set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Presence {
+    /// Not set (first, so a new shell is all zeros).
+    Absent,
+    /// Set.
+    Present,
+}
+
 /// The secrets typed for the board, borrowed from the shell until [`Shell::board_done`].
 #[derive(Clone, Copy)]
 pub struct Secrets<'shell> {
@@ -132,6 +152,7 @@ pub struct Secrets<'shell> {
 pub struct Shell {
     mode: Mode,
     access: Access,
+    protection: Protection,
     /// The entry the console is on (an index into the store), shown in the prompt.
     open: Option<usize>,
     command: Field<COMMAND_BYTES>,
@@ -209,6 +230,10 @@ enum Ask {
     ConfirmPassphrase,
     Pin,
     ConfirmPin,
+    /// The passphrase the vault has now, for a new PIN.
+    CurrentPassphrase,
+    /// The PIN the vault has now, for a new passphrase.
+    CurrentPin,
 }
 
 /// An entry being added or changed.
@@ -294,6 +319,14 @@ const NO_SECRETS_WARNING: &str = "\
 no passphrase and no PIN: the vault will open by itself, and anyone holding the SD card can read it
 ";
 
+impl Protection {
+    /// Neither secret.
+    pub const NONE: Self = Self {
+        passphrase: Presence::Absent,
+        pin: Presence::Absent,
+    };
+}
+
 impl Flow {
     /// Where the flow starts.
     const fn first(self) -> SecretStep {
@@ -307,11 +340,23 @@ impl Flow {
         SecretStep { flow: self, ask }
     }
 
-    /// After the passphrase: setup goes on to the PIN; the others are done.
-    const fn after_passphrase(self) -> Option<SecretStep> {
-        match self {
-            Self::Setup => Some(self.step(Ask::Pin)),
-            Self::Unlock | Self::NewPin | Self::NewPassphrase => None,
+    /// After the passphrase: setup goes on to the PIN, a new passphrase to the current PIN if
+    /// there is one; the others are done.
+    const fn after_passphrase(self, protection: Protection) -> Option<SecretStep> {
+        match (self, protection.pin) {
+            (Self::Setup, _) => Some(self.step(Ask::Pin)),
+            (Self::NewPassphrase, Presence::Present) => Some(self.step(Ask::CurrentPin)),
+            (Self::Unlock | Self::NewPin, _) | (Self::NewPassphrase, Presence::Absent) => None,
+        }
+    }
+
+    /// After the PIN: a new PIN goes on to the current passphrase if there is one; the others
+    /// are done.
+    const fn after_pin(self, protection: Protection) -> Option<SecretStep> {
+        match (self, protection.passphrase) {
+            (Self::NewPin, Presence::Present) => Some(self.step(Ask::CurrentPassphrase)),
+            (Self::Setup | Self::Unlock | Self::NewPassphrase, _)
+            | (Self::NewPin, Presence::Absent) => None,
         }
     }
 
@@ -347,6 +392,7 @@ impl Shell {
     pub const IDLE: Self = Self {
         mode: Mode::Command,
         access: Access::Locked,
+        protection: Protection::NONE,
         open: None,
         command: Field::new(),
         draft: Draft::EMPTY,
@@ -364,6 +410,11 @@ impl Shell {
     pub fn set_access(&mut self, access: Access) {
         self.access = access;
         self.open = None;
+    }
+
+    /// Sets which secrets the vault has.
+    pub const fn set_protection(&mut self, protection: Protection) {
+        self.protection = protection;
     }
 
     /// The secrets typed for [`Action::Setup`], [`Action::Unlock`] or [`Action::NewPin`].
@@ -492,7 +543,7 @@ impl Shell {
 
     /// A secret was typed: checks it, then asks for the next or hands them to the board.
     fn secret_entered(&mut self, step: SecretStep, terminal: &mut impl Terminal) -> Action {
-        match self.draft.after(step) {
+        match self.draft.after(step, self.protection) {
             Ok(Some(next)) => {
                 self.ask_secret(next, terminal);
                 Action::Nothing
@@ -527,6 +578,8 @@ impl Shell {
             (_, Ask::Pin) => {
                 "PIN: 8 of A, B, X, Y as the keys are marked, or empty for none (not shown): "
             }
+            (_, Ask::CurrentPassphrase) => "the vault's passphrase now (not shown): ",
+            (_, Ask::CurrentPin) => "the vault's PIN now, as letters (not shown): ",
         };
         terminal.write(prompt.as_bytes());
     }
@@ -1046,8 +1099,9 @@ impl Draft {
         let (field, limit): (&mut dyn LineEdit, usize) = match ask {
             Ask::Passphrase => (&mut self.password, MAX_PASSWORD_BYTES),
             Ask::ConfirmPassphrase => (&mut self.body, MAX_PASSWORD_BYTES),
-            Ask::Pin => (&mut self.name, MAX_NAME_BYTES),
+            Ask::Pin | Ask::CurrentPin => (&mut self.name, MAX_NAME_BYTES),
             Ask::ConfirmPin => (&mut self.body, MAX_NAME_BYTES),
+            Ask::CurrentPassphrase => (&mut self.password, MAX_PASSWORD_BYTES),
         };
         Editing {
             field,
@@ -1059,20 +1113,24 @@ impl Draft {
 
     /// What comes after `step`: the next secret, `None` to hand them to the board, or what was
     /// wrong and which to ask for again.
-    fn after(&mut self, step: SecretStep) -> StepResult {
+    fn after(&mut self, step: SecretStep, protection: Protection) -> StepResult {
         match (step.flow, step.ask) {
-            (Flow::Unlock, _) => Ok(None),
-            (flow, Ask::Passphrase) => self.passphrase_checked(flow),
-            (flow, Ask::ConfirmPassphrase) => self.passphrase_confirmed(flow),
-            (flow, Ask::Pin) => self.pin_checked(flow),
-            (flow, Ask::ConfirmPin) => self.pin_confirmed(flow),
+            (Flow::Unlock, _) | (_, Ask::CurrentPassphrase) => Ok(None),
+            (_, Ask::CurrentPin) => {
+                self.name.bytes.make_ascii_uppercase();
+                Ok(None)
+            }
+            (flow, Ask::Passphrase) => self.passphrase_checked(flow, protection),
+            (flow, Ask::ConfirmPassphrase) => self.passphrase_confirmed(flow, protection),
+            (flow, Ask::Pin) => self.pin_checked(flow, protection),
+            (flow, Ask::ConfirmPin) => self.pin_confirmed(flow, protection),
         }
     }
 
     /// An empty passphrase means none; any other must be long enough.
-    fn passphrase_checked(&mut self, flow: Flow) -> StepResult {
+    fn passphrase_checked(&mut self, flow: Flow, protection: Protection) -> StepResult {
         if self.password.length == 0 {
-            return Ok(flow.after_passphrase());
+            return Ok(flow.after_passphrase(protection));
         }
         if self.password.length < MIN_PASSPHRASE_BYTES {
             self.password.clear();
@@ -1081,21 +1139,21 @@ impl Draft {
         Ok(Some(flow.step(Ask::ConfirmPassphrase)))
     }
 
-    fn passphrase_confirmed(&mut self, flow: Flow) -> StepResult {
+    fn passphrase_confirmed(&mut self, flow: Flow, protection: Protection) -> StepResult {
         let same = self.body.as_bytes() == self.password.as_bytes();
         self.body.clear();
         if !same {
             self.password.clear();
             return Err(("the two differ; again", flow.step(Ask::Passphrase)));
         }
-        Ok(flow.after_passphrase())
+        Ok(flow.after_passphrase(protection))
     }
 
     /// An empty PIN means none; any other must be [`PIN_LENGTH`] letters from [`PIN_SYMBOLS`]
     /// (upper-cased first).
-    fn pin_checked(&mut self, flow: Flow) -> StepResult {
+    fn pin_checked(&mut self, flow: Flow, protection: Protection) -> StepResult {
         if self.name.length == 0 {
-            return Ok(None);
+            return Ok(flow.after_pin(protection));
         }
         self.name.bytes.make_ascii_uppercase();
         let pin = self.name.as_bytes();
@@ -1108,13 +1166,13 @@ impl Draft {
         Ok(Some(flow.step(Ask::ConfirmPin)))
     }
 
-    /// The PIN typed again must match; then the secrets go to the board.
-    fn pin_confirmed(&mut self, flow: Flow) -> StepResult {
+    /// The PIN typed again must match; then the secrets go on (or to the board).
+    fn pin_confirmed(&mut self, flow: Flow, protection: Protection) -> StepResult {
         self.body.bytes.make_ascii_uppercase();
         let same = self.body.as_bytes() == self.name.as_bytes();
         self.body.clear();
         if same {
-            return Ok(None);
+            return Ok(flow.after_pin(protection));
         }
         self.name.clear();
         Err(("the two differ; again", flow.step(Ask::Pin)))
@@ -1768,6 +1826,32 @@ mod tests {
         session.type_text("pin\r\r");
         assert!(session.shell.secrets().pin.is_empty());
         assert_eq!(session.actions, [Action::NewPassphrase, Action::NewPin]);
+    }
+
+    #[test]
+    fn a_new_secret_asks_for_the_other_current_one() {
+        let mut session = Session::new();
+        session.shell.set_protection(Protection {
+            passphrase: Presence::Present,
+            pin: Presence::Present,
+        });
+        let asked = session.type_text("pin\rxyxyxyxy\rxyxyxyxy\r");
+        assert!(asked.ends_with("the vault's passphrase now (not shown): "));
+        assert!(session.actions.is_empty());
+        session.type_text("the old passphrase\r");
+        assert_eq!(session.actions, [Action::NewPin]);
+        let secrets = session.shell.secrets();
+        assert_eq!(secrets.pin, b"XYXYXYXY");
+        assert_eq!(secrets.passphrase, b"the old passphrase");
+        session.shell.board_done("done", &mut session.screen);
+
+        let asked = session.type_text("passphrase\r\r");
+        assert!(asked.ends_with("the vault's PIN now, as letters (not shown): "));
+        session.type_text("abxyabxy\r");
+        assert_eq!(session.actions, [Action::NewPin, Action::NewPassphrase]);
+        let secrets = session.shell.secrets();
+        assert!(secrets.passphrase.is_empty());
+        assert_eq!(secrets.pin, b"ABXYABXY");
     }
 
     #[test]

@@ -1,6 +1,8 @@
 """Boots the QEMU build on blank SD card images and works the console as a person would. A vault
 with a passphrase and a PIN: the first boot makes it and adds a login, the second refuses a wrong
-passphrase, opens it with the right one and finds the login. A vault with neither: it opens by
+passphrase, opens it with the right one and finds the login, changes the passphrase (refused
+with a wrong PIN) and deletes an entry, each of which writes the vault afresh into the other file;
+the third finds it, refuses the old passphrase and opens with the new. A vault with neither: it opens by
 itself on the next boot. An update: the app image is sent over the console and saved (the caller
 compares the card's APP.IMG with it). Checks the SD driver, FAT, the vault file, the map, Argon2id,
 the sealing, the wipe command and the update path end to end.
@@ -36,6 +38,37 @@ SECOND_BOOT = [
     ("wrong passphrase\n> ", "unlock\r"),
     ("passphrase (not shown): ", "correct horse battery\r"),
     ("unlocked\n> ", "reveal 1\r"),
+    ("password  s3cret\n", "\r"),
+    # A new passphrase asks for the PIN as it is now, then writes the vault afresh with a new key
+    # into the other file.
+    ("> ", "passphrase\r"),
+    ("passphrase: 12 characters", "a new passphrase\r"),
+    ("again: ", "a new passphrase\r"),
+    ("the vault's PIN now", "BBBBBBBB\r"),
+    ("not changed: the vault's other secret was wrong\n> ", "passphrase\r"),
+    ("passphrase: 12 characters", "a new passphrase\r"),
+    ("again: ", "a new passphrase\r"),
+    ("the vault's PIN now", "abxyabxy\r"),
+    ("vault: written afresh", None),
+    ("done\n> ", "add text\r"),
+    ("name: ", "Doomed\r"),
+    ("'.':\n", "gone soon\r"),
+    ("", ".\r"),
+    ("saved 2 Doomed\n2> ", "delete\r"),
+    ("(y/n) ", "y\r"),
+    ("deleted\n", None),
+    ("vault: written afresh", "reboot\r"),
+    ("rebooting on request", None),
+]
+
+# The vault is found again after two rewrites; the old passphrase no longer opens it.
+SECOND_BOOT_AFTER_CHANGES = [
+    ("locked: unlock", "unlock\r"),
+    ("passphrase (not shown): ", "correct horse battery\r"),
+    ("wrong passphrase\n> ", "unlock\r"),
+    ("passphrase (not shown): ", "a new passphrase\r"),
+    ("unlocked\n> ", "list\r"),
+    ("login  Bank", "reveal 1\r"),
     ("password  s3cret\n", "reboot\r"),
     ("rebooting on request", None),
 ]
@@ -152,7 +185,12 @@ def fail(problem, output):
 def main():
     release, flat, card, unprotected_card, short_card, update_card = sys.argv[1:7]
     boot(release, card, FIRST_BOOT)
-    boot(release, card, SECOND_BOOT)
+    second = boot(release, card, SECOND_BOOT)
+    if "Doomed" in second.split("deleted")[-1]:
+        fail("the deleted entry is still listed", second)
+    after = boot(release, card, SECOND_BOOT_AFTER_CHANGES)
+    if "Doomed" in after:
+        fail("the deleted entry came back", after)
     boot(release, card, THIRD_BOOT)
     boot(release, card, FOURTH_BOOT)
     boot(release, unprotected_card, UNPROTECTED_FIRST_BOOT)

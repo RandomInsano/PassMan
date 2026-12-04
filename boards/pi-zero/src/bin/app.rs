@@ -23,7 +23,7 @@ use pass_man_core::platform::Clock;
 use pass_man_core::quick_menu::{
     Gate, Key, LockNote, Pin, QuickMenu, Redraw, Response, TypeRequest, TypingEnd,
 };
-use pass_man_core::shell::{Access, Action, Shell, Terminal};
+use pass_man_core::shell::{Access, Action, Secrets, Shell, Terminal};
 use pass_man_core::ui::framebuffer::{FrameBuffer, SIDE};
 use pass_man_core::vault;
 use pass_man_pi_zero::console::{Console, KeySend};
@@ -31,7 +31,9 @@ use pass_man_pi_zero::firmware_update::{self, APP_FILE, BACKUP_FILE, Update, Upd
 use pass_man_pi_zero::log;
 use pass_man_pi_zero::pirate_audio::{self, Display, PirateAudio};
 use pass_man_pi_zero::timer::SystemTimer;
-use pass_man_pi_zero::vault_session::{PinOutcome, SessionError, State, VaultSession};
+use pass_man_pi_zero::vault_session::{
+    PinOutcome, SecretChange, SessionError, State, VaultSession,
+};
 use pass_man_pi_zero::watchdog::Watchdog;
 use pass_man_pi_zero::{HANG_TIMEOUT_MICROS, log_line};
 
@@ -183,6 +185,44 @@ impl Terminal for LogTerminal {
     }
 }
 
+/// The change the console typed: the new secret, and the other one as it is now.
+const fn secret_change(secret: Secret, typed: Secrets<'_>) -> SecretChange<'_> {
+    match secret {
+        Secret::Pin => SecretChange::Pin {
+            new: typed.pin,
+            passphrase: typed.passphrase,
+        },
+        Secret::Passphrase => SecretChange::Passphrase {
+            new: typed.passphrase,
+            pin: typed.pin,
+        },
+    }
+}
+
+/// What the console says when a secret was not changed.
+fn change_refused(error: &SessionError) -> &'static str {
+    match error {
+        SessionError::Vault(vault::Error::WrongSecret) => {
+            "not changed: the vault's other secret was wrong"
+        }
+        SessionError::TooSoon { seconds } => {
+            log_line!("vault: {seconds} s to wait after wrong tries");
+            "not changed: too soon after a wrong try"
+        }
+        SessionError::WouldLoseEntries => {
+            "not changed: some stored entries can't be opened, and would be lost"
+        }
+        other @ (SessionError::NoCard
+        | SessionError::WrongState(_)
+        | SessionError::Store(_)
+        | SessionError::Vault(_)
+        | SessionError::Busy) => {
+            log_line!("vault: not changed: {other:?}");
+            "not changed (see the log)"
+        }
+    }
+}
+
 /// Gives one typed byte to the shell.
 fn type_into_shell(byte: u8) -> Action {
     critical_section::with(|section| {
@@ -276,7 +316,11 @@ impl Board<'_> {
             State::Locked => (Gate::Locked(self.lock_note()), Access::Locked),
             State::Open => (Gate::Open, Access::Open),
         };
-        with_shell_and_entries(|shell, _| shell.set_access(access));
+        let protection = self.vault.protection();
+        with_shell_and_entries(|shell, _| {
+            shell.set_access(access);
+            shell.set_protection(protection);
+        });
         self.set_gate(gate);
     }
 
@@ -354,8 +398,8 @@ impl Board<'_> {
 
     /// Opens a vault that has no secret to wait for.
     fn open_if_unprotected(&mut self) {
-        let vault = &mut self.vault;
-        match with_entries(|entries| vault.open_unprotected(entries)).flatten() {
+        let (vault, watchdog) = (&mut self.vault, &mut self.watchdog);
+        match with_entries(|entries| vault.open_unprotected(entries, watchdog)).flatten() {
             Some(Ok(count)) => log_line!("vault: opened (it has no secret); {count} entries"),
             Some(Err(error)) => log_line!("vault: not opened: {error:?}"),
             None => {}
@@ -486,8 +530,9 @@ impl Board<'_> {
     }
 
     fn entry_removed(&mut self, id: EntryId) {
-        if self.vault.state() == State::Open
-            && let Err(error) = self.vault.forget(id)
+        let (vault, watchdog) = (&mut self.vault, &mut self.watchdog);
+        if vault.state() == State::Open
+            && let Some(Err(error)) = with_entries(|entries| vault.forget(id, entries, watchdog))
         {
             log_line!("vault: the deletion was NOT written to the SD card: {error:?}");
         }
@@ -541,21 +586,15 @@ impl Board<'_> {
     /// Seals the secret typed for `pin` or `passphrase` (none if empty) into the vault.
     fn new_secret(&mut self, secret: Secret) {
         let (vault, watchdog) = (&mut self.vault, &mut self.watchdog);
-        with_shell_and_entries(|shell, _| {
-            let typed = shell.secrets();
-            let set = match secret {
-                Secret::Pin => vault.set_pin(typed.pin, watchdog),
-                Secret::Passphrase => vault.set_passphrase(typed.passphrase, watchdog),
-            };
-            let message = match (set, vault.is_unprotected()) {
-                (Ok(()), true) => {
+        with_shell_and_entries(|shell, entries| {
+            let change = secret_change(secret, shell.secrets());
+            let set = vault.change_secret(change, entries, watchdog);
+            let message = match set {
+                Ok(()) if vault.is_unprotected() => {
                     "done: with no PIN and no passphrase the vault now opens by itself"
                 }
-                (Ok(()), false) => "done",
-                (Err(error), _) => {
-                    log_line!("vault: not changed: {error:?}");
-                    "not changed (see the log)"
-                }
+                Ok(()) => "done",
+                Err(error) => change_refused(&error),
             };
             shell.board_done(message, &mut LogTerminal);
         });

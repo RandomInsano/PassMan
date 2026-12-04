@@ -26,6 +26,11 @@ use crate::platform::{Entropy, NoEntropy};
 
 /// The vault's own record ids; entries start at `entry_store::FIRST_ENTRY_ID`.
 pub const HEADER_ID: u32 = 0;
+/// The header's record is written last whenever a vault file is written afresh, so a file with
+/// one is complete. It holds the header behind the file's generation ([`encode_header_record`]):
+/// of two complete files, the higher generation is the vault.
+pub const HEADER_RECORD_BYTES: usize = GENERATION_BYTES + HEADER_BYTES;
+const GENERATION_BYTES: usize = 4;
 /// The record counting wrong PINs since the last right one.
 pub const PIN_FAILURES_ID: u32 = 1;
 /// The record counting wrong passphrases since the last right one: each costs the same growing
@@ -474,6 +479,28 @@ pub fn open_entry<'sealed>(
     decode(plain).ok_or(Error::Corrupt)
 }
 
+/// The header record's stored form: the vault file's generation, then the header.
+pub fn encode_header_record(generation: u32, header: &Header) -> [u8; HEADER_RECORD_BYTES] {
+    let mut out = [0_u8; HEADER_RECORD_BYTES];
+    copy_pieces(&mut out, &[&generation.to_le_bytes(), &header.encode()]);
+    out
+}
+
+/// Reads a header record: the generation and the header. A record from before generations (a
+/// bare header) is generation 0.
+///
+/// # Errors
+/// [`Error::Corrupt`] if `bytes` are neither form.
+pub fn decode_header_record(bytes: &[u8]) -> Result<(u32, Header), Error> {
+    if bytes.len() == HEADER_BYTES {
+        return Ok((0, Header::decode(bytes)?));
+    }
+    let (generation, header) = bytes
+        .split_first_chunk::<GENERATION_BYTES>()
+        .ok_or(Error::Corrupt)?;
+    Ok((u32::from_le_bytes(*generation), Header::decode(header)?))
+}
+
 /// A failure record's stored form (wrong PINs or wrong passphrases).
 pub const fn encode_failures(failures: u8) -> [u8; 1] {
     [failures]
@@ -904,6 +931,16 @@ mod tests {
         );
         assert_eq!(seconds(13), 3600);
         assert_eq!(seconds(u8::MAX), 3600);
+    }
+
+    #[test]
+    fn header_records_carry_a_generation_and_old_bare_headers_are_generation_0() {
+        let (header, _key) = create(None, None, CHEAP, &mut Counter(0), &mut memory()).unwrap();
+        let record = encode_header_record(7, &header);
+        assert_eq!(decode_header_record(&record), Ok((7, header.clone())));
+        assert_eq!(decode_header_record(&header.encode()), Ok((0, header)));
+        assert_eq!(decode_header_record(&record[1..]), Err(Error::Corrupt));
+        assert_eq!(decode_header_record(&[]), Err(Error::Corrupt));
     }
 
     #[test]

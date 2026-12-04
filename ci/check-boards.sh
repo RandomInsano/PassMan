@@ -68,6 +68,20 @@ flat=$(mktemp)
 "$(find "$(rustc --print sysroot)" -name llvm-objcopy | head -1)" -O binary "$release/app" "$flat"
 # shellcheck disable=SC2086 # the card paths have no spaces (mktemp)
 python3 -I ci/qemu-console-test.py "$release" "$flat" $cards
+# The vault card's vault was written afresh twice (into VAULT2.BIN, then back): the idle file
+# must hold nothing but erased bytes, old headers and the deleted entry included.
+vault_card=$(echo $cards | cut -d' ' -f1)
+idle=$(mktemp)
+config=$(mktemp)
+printf 'drive x: file="%s" partition=1\nmtools_skip_check=1\n' "$vault_card" >"$config"
+MTOOLSRC=$config mcopy -o x:VAULT2.BIN "$idle"
+if python3 -I -c 'import sys; sys.exit(open(sys.argv[1], "rb").read().strip(b"\xff") != b"")' "$idle"; then
+  :
+else
+  echo "QEMU vault: VAULT2.BIN is not erased after the vault moved back to VAULT.BIN" >&2
+  exit 1
+fi
+rm -f "$idle" "$config"
 update_card=${cards##* }
 saved=$(mktemp)
 config=$(mktemp)
