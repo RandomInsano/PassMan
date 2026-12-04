@@ -30,11 +30,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          ci=$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --event push --limit 1 \
+          ci=$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --limit 1 \
             --json status,conclusion,url --jq '.[0] | "\(.status) \(.conclusion) \(.url)"')
           case "$ci" in
             "completed success "*) echo "CI passed: ${ci##* }" ;;
-            "") echo "::error::CI never ran on $GITHUB_SHA: push it to main, then re-run this"
+            "") echo "::error::CI never ran on $GITHUB_SHA: push it to main (or run CI from the Actions tab), then re-run this"
               exit 1 ;;
             "completed "*) echo "::error::CI failed on $GITHUB_SHA: ${ci##* }"
               exit 1 ;;

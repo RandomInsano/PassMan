@@ -98,6 +98,11 @@ Push `main` and wait for CI to pass on GitHub, then `tools/release.sh 1.2.0` tag
 the tag (`1.2.0-rc1` makes a pre-release). `.github/workflows/release.yml` builds and publishes the SD card zip,
 but only for a commit CI already passed; if CI was still running, re-run the Release job once it is green.
 
+Dependabot (`.github/dependabot.yml`) opens weekly updates for both lockfiles and the workflows' actions.
+Patch and minor ones merge themselves once CI passes (`.github/workflows/dependabot-auto-merge.yml`); a major one
+waits for review. Such a merge starts no CI run on `main`, so before tagging it run CI from the Actions tab
+(or push something of your own on top).
+
 ## Standalone (later)
 
 Copy the contents of `target/pi-zero-boot/` onto the SD card; the card's `app.img` is what runs without a host.

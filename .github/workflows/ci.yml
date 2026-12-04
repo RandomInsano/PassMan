@@ -6,6 +6,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # A Dependabot merge lands on main without starting CI (merges made with a workflow's token start
+  # no workflows): run it from the Actions tab before tagging such a commit for release.
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}

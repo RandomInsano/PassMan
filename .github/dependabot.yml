@@ -1,0 +1,28 @@
+# Weekly dependency updates. Patch and minor updates merge themselves once CI passes
+# (.github/workflows/dependabot-auto-merge.yml); a major update waits for a person.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      core:
+        update-types: [minor, patch]
+
+  # The Pi Zero board has its own lockfile (excluded from the root workspace).
+  - package-ecosystem: cargo
+    directory: /boards/pi-zero
+    schedule:
+      interval: weekly
+    groups:
+      pi-zero:
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        update-types: [minor, patch]
