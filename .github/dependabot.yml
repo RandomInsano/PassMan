@@ -1,5 +1,5 @@
-# Weekly dependency updates. Patch and minor updates merge themselves once CI passes
-# (.github/workflows/dependabot-auto-merge.yml); a major update waits for a person.
+# Weekly dependency updates as pull requests: CI runs on each, and a person reviews and merges it
+# (nothing merges itself: this is a password manager).
 version: 2
 updates:
   - package-ecosystem: cargo
