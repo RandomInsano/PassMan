@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Builds the Pi Zero app and assembles the SD card's boot directory: the GPU firmware, config.txt
-# and app.img. Prints the directory's path. The GPU firmware is downloaded once into target/ and
-# checked against pinned SHA-256 sums (BUILD.md explains how to update them).
+# Builds the Pi Zero app and assembles the SD card's boot directory: the GPU firmware and its
+# licence, config.txt and app.img. Prints the directory's path. The firmware is downloaded once into
+# target/ and checked against pinned SHA-256 sums (BUILD.md explains how to update them).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 firmware_tag=1.20260915
-firmware_files="bootcode.bin start_cd.elf fixup_cd.dat"
+firmware_files="bootcode.bin start_cd.elf fixup_cd.dat LICENCE.broadcom"
 board=boards/pi-zero
 out=target/pi-zero-boot
 cache=target/pi-firmware-$firmware_tag

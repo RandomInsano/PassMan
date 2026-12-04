@@ -64,7 +64,7 @@ The key is the product ID, vendor ID and HID country code in decimal (0x0001, 0x
 ## Deploying over USB
 
 Once, set up the SD card: run `tools/pi-zero-image.sh` and copy everything in `target/pi-zero-boot/`
-(`bootcode.bin`, `start_cd.elf`, `fixup_cd.dat`, `config.txt`, `app.img`) to the card's FAT partition. Delete any
+(`bootcode.bin`, `start_cd.elf`, `fixup_cd.dat`, `LICENCE.broadcom`, `config.txt`, `app.img`) to the card's FAT partition. Delete any
 old `kernel.img`, `loader.img`, `start.elf` or `fixup.dat` there.
 
 Then, with the Pi's **USB** port (the inner one, not PWR) connected to this machine:
@@ -79,7 +79,8 @@ If a new build can't start, put the card in the Mac and rename `app.bak` to `app
 `fixup_cd.dat`, which load faster and are all an app without video needs) from the
 `raspberrypi/firmware` release pinned in the script, and checks it against `boards/pi-zero/firmware.sha256`.
 To move to a newer release, change the tag, delete `target/pi-firmware-*`, download, review, and
-regenerate the sums with `shasum -a 256 bootcode.bin start_cd.elf fixup_cd.dat`.
+regenerate the sums with `shasum -a 256 bootcode.bin start_cd.elf fixup_cd.dat LICENCE.broadcom` (the
+licence goes on the card and in each release, as its terms require).
 
 ## Standalone (later)
 

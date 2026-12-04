@@ -1,0 +1,63 @@
+# On a version tag (v0.1.0, v0.2.0-rc1, ...): run every check, build the SD card's boot directory
+# with tools/pi-zero-image.sh, and publish it as a zip to extract onto the card (README.md).
+# A tag with a hyphen is published as a pre-release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Keep in step with boards/pi-zero/rust-toolchain.toml.
+  BOARD_TOOLCHAIN: nightly-2026-09-02
+
+jobs:
+  check:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchains
+        run: |
+          rustup toolchain install stable --profile minimal --component llvm-tools
+          rustup default stable
+          rustup toolchain install "$BOARD_TOOLCHAIN" --profile minimal --component rust-src
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: boards/pi-zero -> target
+
+      - name: Build the boot directory
+        run: tools/pi-zero-image.sh
+
+      - name: Package
+        id: package
+        run: |
+          name="pass_man-${GITHUB_REF_NAME}-pi-zero"
+          mkdir -p dist
+          cp README.md LICENSE-MIT LICENSE-APACHE target/pi-zero-boot/
+          (cd target/pi-zero-boot && zip -X -r "../../dist/$name.zip" .)
+          (cd dist && sha256sum "$name.zip" > SHA256SUMS)
+          cat dist/SHA256SUMS
+          echo "zip=dist/$name.zip" >> "$GITHUB_OUTPUT"
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prerelease=()
+          case "$GITHUB_REF_NAME" in *-*) prerelease=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            --title "pass_man $GITHUB_REF_NAME" "${prerelease[@]}" \
+            "${{ steps.package.outputs.zip }}" dist/SHA256SUMS

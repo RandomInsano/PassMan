@@ -27,6 +27,8 @@ library packaging.
   not set up on hardware; under the `qemu` feature (QEMU has no USB) it is the console. The log (`log.rs`,
   `log_line!`) keeps a 64 KiB `LogBuffer` (enough to show a whole text item) for the console's sink (`log::Sink`),
   drained while a terminal has the port open (DTR).
+- `.github/workflows/`: `ci.yml` runs `ci/check-all.sh` on Ubuntu; `release.yml` publishes `target/pi-zero-boot/`
+  as a zip on a `v*` tag. The board's nightly is named there too: keep it in step with `rust-toolchain.toml`.
 - `tools/`: `pi-zero-image.sh` (build + SD boot directory), `deploy.sh`/`deploy.py` (install over USB),
   `qemu-pi-zero.sh` (the `cargo run` runner). `BUILD.md` has the steps.
 

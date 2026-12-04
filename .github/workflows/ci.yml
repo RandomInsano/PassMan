@@ -1,0 +1,48 @@
+# Runs ci/check-all.sh, the same checks every commit must pass locally: fmt, conventions, clippy,
+# the core's tests, docs, the Pi Zero builds and the QEMU boot and console tests.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Keep in step with boards/pi-zero/rust-toolchain.toml.
+  BOARD_TOOLCHAIN: nightly-2026-09-02
+
+jobs:
+  check-all:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools (BUILD.md)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends jq qemu-system-arm mtools
+
+      - name: Install Rust toolchains
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt,llvm-tools
+          rustup default stable
+          rustup toolchain install "$BOARD_TOOLCHAIN" --profile minimal --component rust-src,clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            boards/pi-zero -> target
+
+      - name: ci/check-all.sh
+        run: ci/check-all.sh
